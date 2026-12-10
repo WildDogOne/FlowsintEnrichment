@@ -34,6 +34,24 @@ def test_kql_str_escapes_backslash_and_quote():
     assert kql_str("dom\\user") == '"dom\\\\user"'
 
 
+def test_hunting_call_pins_endpoint_and_body(monkeypatch):
+    """Regression: /security/hunting/query does not exist (HTTP 400); the call
+    must go to runHuntingQuery with a capital-Q Query body."""
+    seen = {}
+
+    def fake_post(url, data=None, json=None, headers=None, timeout=None):
+        if "oauth2" in url:
+            return FakeResponse(payload={"access_token": "tok", "expires_in": 3600})
+        seen["url"] = url
+        seen["json"] = json
+        return FakeResponse(payload={"results": []})
+
+    monkeypatch.setattr("flowsint_enrichers.custom.xdr.client.requests.post", fake_post)
+    make_client().hunting_query("DeviceLogonEvents | take 1")
+    assert seen["url"] == "https://graph.microsoft.com/v1.0/security/runHuntingQuery"
+    assert seen["json"] == {"Query": "DeviceLogonEvents | take 1"}
+
+
 def test_token_is_cached_across_queries(monkeypatch):
     calls = []
 

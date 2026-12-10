@@ -15,8 +15,26 @@ Initial overlay repo (upstream 1.2.14):
   client-credentials token, 429/5xx backoff, one-shot 401 refresh, `XdrError`
   envelope; shared `vaultSecret` params (`XDR_TENANT_ID/_CLIENT_ID/_CLIENT_SECRET`).
 - Overlay `Dockerfile` (upstream image + `COPY custom/`), Makefile, README.
-- 26 tests — mocked client + graph service, incl. end-to-end `execute()` with a
+- 28 tests — mocked client + graph service, incl. end-to-end `execute()` with a
   fake vault (production-style construction).
+
+Fixed after the first live test on the deployment (flowsint 1.2.14):
+
+- **Hunting endpoint was wrong** — `/v1.0/security/hunting/query` does not exist
+  (HTTP 400 "Resource not found for the segment 'hunting'"). Corrected to
+  `POST /v1.0/security/runHuntingQuery` with body key `Query`
+  ([MS docs](https://learn.microsoft.com/en-us/graph/api/security-security-runhuntingquery)).
+  The client tests mocked `requests.post` without asserting URL/body, which is why
+  this passed — they now pin the endpoint URL and the `{"Query": ...}` body.
+- **Permission was wrong in all docs** — a Graph token for `runHuntingQuery` needs
+  the Graph app permission **`ThreatHunting.Read.All`** (admin consent);
+  `AdvancedHunting.Read.All` belongs to the legacy Defender API.
+- **Vault keys auto-resolve by name** — `XDR_TENANT_ID`/`XDR_CLIENT_ID`/
+  `XDR_CLIENT_SECRET` are now `required: False` in the schema (the UI form no
+  longer forces a selection on every launch; Flowsint's `resolve_params` falls
+  back to the vault entry named like the param). The enricher validates the
+  resolved values pre-flight: missing keys are reported as FAILED with
+  "Missing vault key(s): …" before any token/HTTP call, never as zero logons.
 
 Fixed during pre-release review against upstream v1.2.14:
 

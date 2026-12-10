@@ -4,8 +4,10 @@ Runs an advanced-hunting KQL query per username, aggregated server-side
 (summarize by DeviceName, top N) — never raw event rows. Adds one
 `Device` node per hit plus a `LOGGED_ON_TO` edge from the Username node.
 
-Requires vault keys XDR_TENANT_ID, XDR_CLIENT_ID, XDR_CLIENT_SECRET
-(app registration with AdvancedHunting.Read.All).
+Vault keys XDR_TENANT_ID, XDR_CLIENT_ID, XDR_CLIENT_SECRET are resolved by
+name from the user's Vault (app registration with Graph app permission
+ThreatHunting.Read.All). Missing keys are reported as FAILED before any
+HTTP call, never as zero logons.
 
 Caveats baked into the query:
 - Defender hunting retention is 30 days — the `days` param never exceeds that.
@@ -139,16 +141,33 @@ class UsernameToDevicesEnricher(Enricher):
         top = self._bounded_int("max_devices", default=200, low=1, high=1000)
         logon_filter = LOGON_TYPE_FILTERS.get(self.params.get("logon_types", "all"), "")
 
-        client = MsXdrClient(
-            self.get_secret("XDR_TENANT_ID"),
-            self.get_secret("XDR_CLIENT_ID"),
-            self.get_secret("XDR_CLIENT_SECRET"),
-        )
-
         # Rows per username; postprocess() turns them into nodes/edges.
         # None marks a failed query (distinct from a genuine zero-hit list).
         self._logons: Dict[str, Optional[List[Dict[str, Any]]]] = {}
         results: List[OutputType] = []  # noqa: F821
+
+        # Pre-flight: vault secrets resolve by param name (resolve_params
+        # fallback); validate before ANY token/HTTP call so a misconfigured
+        # vault is reported as FAILED, not as zero logons.
+        creds = {
+            name: self.get_secret(name)
+            for name in ("XDR_TENANT_ID", "XDR_CLIENT_ID", "XDR_CLIENT_SECRET")
+        }
+        missing = [name for name, value in creds.items() if not value]
+        if missing:
+            msg = (
+                f"Missing vault key(s): {', '.join(missing)}. "
+                "Create them under Vault with exactly these names."
+            )
+            Logger.error(self.sketch_id, {"message": f"username_to_devices: {msg}"})
+            self.log_graph_message(f"username_to_devices FAILED: {msg}")
+            for username in data:
+                self._logons[username.value] = None
+            return results
+
+        client = MsXdrClient(
+            creds["XDR_TENANT_ID"], creds["XDR_CLIENT_ID"], creds["XDR_CLIENT_SECRET"]
+        )
 
         for index, username in enumerate(data):
             bare = self._bare_username(username.value)

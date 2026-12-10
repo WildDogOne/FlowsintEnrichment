@@ -32,8 +32,12 @@ class FakeClient:
         self.rows = rows if rows is not None else SAMPLE_ROWS
         self.error = error
         self.queries = []
+        self.constructions = 0
+        self.creds = None
 
     def __call__(self, tenant_id, client_id, client_secret):
+        self.constructions += 1
+        self.creds = (tenant_id, client_id, client_secret)
         return self
 
     def hunting_query(self, query):
@@ -212,8 +216,46 @@ async def test_execute_resolves_vault_secrets_and_writes_graph(monkeypatch):
     assert len(results) == 2
     assert fake.queries and "svc-example" in fake.queries[0]
     assert "ago(14d)" in fake.queries[0]  # vault-resolved params survive async_init
+    # No XDR_* launch params: all three resolved from the vault by name.
+    assert fake.creds == ("tenant", "client", "secret")
     assert graph.create_relationship.call_count == 2
     assert graph.flush.called
+
+
+@pytest.mark.asyncio
+async def test_missing_vault_key_fails_cleanly_before_any_http_call(monkeypatch):
+    fake = FakeClient()
+    monkeypatch.setattr(
+        "flowsint_enrichers.custom.username.to_devices.MsXdrClient", fake
+    )
+    graph = MagicMock()
+
+    class PartialVault(FakeVault):
+        def get_secret(self, key):
+            if key == "XDR_CLIENT_SECRET":
+                return None
+            return super().get_secret(key)
+
+    enricher = UsernameToDevicesEnricher(
+        sketch_id="test-sketch",
+        scan_id="test-scan",
+        vault=PartialVault(),
+        params={},
+        graph_service=graph,
+    )
+
+    results = await enricher.execute([Username(value="svc-example")])
+
+    assert results == []
+    # No client construction, hence no token request either.
+    assert fake.constructions == 0
+    assert fake.queries == []
+    # FAILED, not zero logons.
+    assert enricher._logons["svc-example"] is None
+    logged = [c.args[0] for c in graph.log_graph_message.call_args_list]
+    assert any("Missing vault key(s): XDR_CLIENT_SECRET" in m for m in logged)
+    assert any("FAILED" in m for m in logged)
+    graph.create_relationship.assert_not_called()
 
 
 @pytest.mark.asyncio

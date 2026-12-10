@@ -10,7 +10,7 @@ network.
 
 ```bash
 make dev-setup   # venv + upstream 1.2.14 packages editable (cloned to .upstream/)
-make test        # 26 tests, client + graph service mocked
+make test        # 28 tests, client + graph service mocked
 ```
 
 ## Enrichers
@@ -27,11 +27,17 @@ Handles `DOMAIN\user`, `MACHINE\user`, UPN and case variants; normalizes
 `device_id` to lowercase (it is the MERGE key — variants would duplicate nodes);
 a failed query is reported as FAILED, never as "zero logons".
 
-**Vault keys** (per Flowsint user — whoever starts the scan): `XDR_TENANT_ID`,
-`XDR_CLIENT_ID`, `XDR_CLIENT_SECRET` of a dedicated app registration with
-**`AdvancedHunting.Read.All`** and a short-lived secret. If the Flowsint instance
-is not on corporate infrastructure, clear the data-residency implications
-(tenant creds + login data) with your security team first.
+**Vault keys** (per Flowsint user — whoever starts the scan): create
+`XDR_TENANT_ID`, `XDR_CLIENT_ID`, `XDR_CLIENT_SECRET` under **Vault with exactly
+these names** — Flowsint resolves vault entries by param name, so the launch-form
+fields can stay empty (they are optional in the schema). A missing key fails the
+scan as FAILED before any HTTP call, never as "zero logons". Creds come from a
+dedicated app registration with the **Microsoft Graph application permission
+`ThreatHunting.Read.All`** (admin consent; the legacy `AdvancedHunting.Read.All`
+belongs to the Defender API `api.security.microsoft.com`, not Graph) and a
+short-lived secret. If the Flowsint instance is not on corporate infrastructure,
+clear the data-residency implications (tenant creds + login data) with your
+security team first.
 
 ## Layout
 

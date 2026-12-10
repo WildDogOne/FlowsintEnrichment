@@ -3,8 +3,10 @@
 Plain `requests` only: the flowsint-api image ships `requests`/`httpx`/`aiohttp`
 but no MSAL/azure-identity, and there is no way to pip-install at runtime.
 
-Auth is client-credentials against Entra ID; queries go to the advanced
-hunting endpoint (`/security/hunting/query`, app needs `AdvancedHunting.Read.All`).
+Auth is client-credentials against Entra ID; queries go to the Graph
+advanced-hunting endpoint (`POST /security/runHuntingQuery`, app permission
+`ThreatHunting.Read.All` with admin consent — NOT the legacy
+`AdvancedHunting.Read.All` of api.security.microsoft.com).
 """
 
 import time
@@ -14,7 +16,7 @@ import requests
 
 TOKEN_URL = "https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"
 TOKEN_SCOPE = "https://graph.microsoft.com/.default"
-HUNTING_URL = "https://graph.microsoft.com/v1.0/security/hunting/query"
+HUNTING_URL = "https://graph.microsoft.com/v1.0/security/runHuntingQuery"
 
 # MS allows up to 10 min query runtime; stay just below that.
 DEFAULT_TIMEOUT = 120
@@ -115,7 +117,8 @@ class MsXdrClient:
                 response = requests.post(
                     HUNTING_URL,
                     headers={"Authorization": f"Bearer {token}"},
-                    json={"query": query},
+                    # Graph runHuntingQuery expects {"Query": ...} (capital Q).
+                    json={"Query": query},
                     timeout=self.timeout,
                 )
             except requests.RequestException as e:
