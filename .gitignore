@@ -224,3 +224,6 @@ __marimo__/
 
 # local dev
 .upstream/
+
+# local agent directives (contain deployment/ops instructions, not repo content)
+AGENTS.md
