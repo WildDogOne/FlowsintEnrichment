@@ -47,15 +47,25 @@ class FakeClient:
         return self.rows
 
 
+class FakeVault:
+    """Production resolves the XDR creds by key NAME from the user's vault —
+    they are no longer launch-form params."""
+
+    def get_secret(self, key):
+        return {
+            "XDR_TENANT_ID": "tenant",
+            "XDR_CLIENT_ID": "client",
+            "XDR_CLIENT_SECRET": "secret",
+        }.get(key)
+
+
 def make_enricher(**params):
-    base = {
-        "XDR_TENANT_ID": "tenant",
-        "XDR_CLIENT_ID": "client",
-        "XDR_CLIENT_SECRET": "secret",
-    }
-    base.update(params)
     return UsernameToDevicesEnricher(
-        sketch_id="test-sketch", scan_id="test-scan", params=base, graph_service=MagicMock()
+        sketch_id="test-sketch",
+        scan_id="test-scan",
+        vault=FakeVault(),
+        params=params,
+        graph_service=MagicMock(),
     )
 
 
@@ -74,9 +84,12 @@ def test_metadata():
     assert UsernameToDevicesEnricher.output_schema()["type"] == "Device"
 
 
-def test_params_schema_declares_vault_secrets():
-    names = {p["name"] for p in UsernameToDevicesEnricher.get_params_schema()}
-    assert {"XDR_TENANT_ID", "XDR_CLIENT_ID", "XDR_CLIENT_SECRET", "days", "max_devices"} <= names
+def test_params_schema_has_no_vault_fields():
+    """Vault keys must NOT appear in the launch form (the UI would force a
+    manual KeySelector selection on every run); they resolve by name instead."""
+    schema = UsernameToDevicesEnricher.get_params_schema()
+    assert {p["name"] for p in schema} == {"days", "max_devices", "logon_types"}
+    assert all(p["type"] != "vaultSecret" for p in schema)
 
 
 # ---------------------------------------------------------------------------
@@ -168,7 +181,8 @@ def test_postprocess_distinguishes_failure_from_zero_hits():
     enricher = UsernameToDevicesEnricher(
         sketch_id="test-sketch",
         scan_id="test-scan",
-        params={"XDR_TENANT_ID": "t", "XDR_CLIENT_ID": "c", "XDR_CLIENT_SECRET": "s"},
+        vault=FakeVault(),
+        params={},
         graph_service=graph,
     )
     failed = Username(value="ghostuser")
@@ -187,15 +201,6 @@ def test_postprocess_distinguishes_failure_from_zero_hits():
 # vault + params, no params_schema argument) — this is what caught the
 # params_schema-not-injected bug.
 # ---------------------------------------------------------------------------
-class FakeVault:
-    def get_secret(self, key):
-        return {
-            "XDR_TENANT_ID": "tenant",
-            "XDR_CLIENT_ID": "client",
-            "XDR_CLIENT_SECRET": "secret",
-        }.get(key)
-
-
 @pytest.mark.asyncio
 async def test_execute_resolves_vault_secrets_and_writes_graph(monkeypatch):
     fake = FakeClient()
@@ -261,6 +266,55 @@ async def test_missing_vault_key_fails_cleanly_before_any_http_call(monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_empty_string_vault_value_counts_as_missing(monkeypatch):
+    fake = FakeClient()
+    monkeypatch.setattr(
+        "flowsint_enrichers.custom.username.to_devices.MsXdrClient", fake
+    )
+    graph = MagicMock()
+
+    class EmptyValueVault(FakeVault):
+        def get_secret(self, key):
+            return "" if key == "XDR_TENANT_ID" else super().get_secret(key)
+
+    enricher = UsernameToDevicesEnricher(
+        sketch_id="test-sketch",
+        scan_id="test-scan",
+        vault=EmptyValueVault(),
+        params={},
+        graph_service=graph,
+    )
+
+    results = await enricher.execute([Username(value="svc-example")])
+    assert results == []
+    assert fake.constructions == 0
+    logged = [c.args[0] for c in graph.log_graph_message.call_args_list]
+    assert any("Missing vault key(s): XDR_TENANT_ID" in m for m in logged)
+
+
+@pytest.mark.asyncio
+async def test_legacy_template_params_survive_and_vault_still_wins(monkeypatch):
+    """Old saved templates may still carry XDR_* launch params; async_init
+    must drop them silently (no ValidationError) and resolution must come
+    from the vault."""
+    fake = FakeClient()
+    monkeypatch.setattr(
+        "flowsint_enrichers.custom.username.to_devices.MsXdrClient", fake
+    )
+    enricher = UsernameToDevicesEnricher(
+        sketch_id="test-sketch",
+        scan_id="test-scan",
+        vault=FakeVault(),
+        params={"XDR_TENANT_ID": "stale-template-value"},
+        graph_service=MagicMock(),
+    )
+
+    results = await enricher.execute([Username(value="svc-example")])
+    assert len(results) == 2
+    assert fake.creds == ("tenant", "client", "secret")  # vault, not the stale param
+
+
+@pytest.mark.asyncio
 async def test_scan_bounds_params(monkeypatch):
     fake = FakeClient(rows=[])
     monkeypatch.setattr(
@@ -282,7 +336,8 @@ def test_postprocess_creates_nodes_and_logged_on_to_edges():
     enricher = UsernameToDevicesEnricher(
         sketch_id="test-sketch",
         scan_id="test-scan",
-        params={"XDR_TENANT_ID": "t", "XDR_CLIENT_ID": "c", "XDR_CLIENT_SECRET": "s"},
+        vault=FakeVault(),
+        params={},
         graph_service=graph,
     )
     username = Username(value=r"CORP\svc-example")
@@ -308,7 +363,8 @@ def test_postprocess_logs_negative_result():
     enricher = UsernameToDevicesEnricher(
         sketch_id="test-sketch",
         scan_id="test-scan",
-        params={"XDR_TENANT_ID": "t", "XDR_CLIENT_ID": "c", "XDR_CLIENT_SECRET": "s"},
+        vault=FakeVault(),
+        params={},
         graph_service=graph,
     )
     username = Username(value="dormant-user")  # dormant account, expected zero hits

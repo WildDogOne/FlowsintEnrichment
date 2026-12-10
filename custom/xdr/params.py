@@ -1,37 +1,22 @@
-"""Param-schema building blocks shared by all Microsoft XDR enrichers.
+"""Vault-key naming convention shared by all Microsoft XDR enrichers.
 
-Vault keys are per Flowsint user (the vault of whoever starts the scan).
-All three are declared optional in the UI form: Flowsint 1.2.14's
-resolve_params() falls back to the vault entry named exactly like the param,
-so leaving the launch-form fields empty works as long as the user created
-XDR_TENANT_ID / XDR_CLIENT_ID / XDR_CLIENT_SECRET in their Vault. The
-enricher itself validates the resolved values before any HTTP call.
+These keys are deliberately NOT part of the launch-form param schema: the
+Flowsint UI (enricher-params-sheet.tsx) renders a vault KeySelector for every
+vaultSecret param, which forces a manual selection on every launch even
+though the vault entries are named exactly like the params. Instead, the
+enrichers resolve them by name straight from the starting user's vault
+(Vault.get_secret supports lookup by key name since 1.2.14).
+
+Every user who runs an XDR enricher must create these three keys in their
+Vault with exactly these names.
 """
 
 from typing import Any, Dict, List
 
-XDR_VAULT_PARAMS: List[Dict[str, Any]] = [
-    {
-        "name": "XDR_TENANT_ID",
-        "type": "vaultSecret",
-        "required": False,
-        "description": "Entra ID tenant (directory) ID. Optional: if empty, the vault key named XDR_TENANT_ID is used.",
-    },
-    {
-        "name": "XDR_CLIENT_ID",
-        "type": "vaultSecret",
-        "required": False,
-        "description": "App registration client ID (Graph app permission ThreatHunting.Read.All, admin consent). Optional: if empty, the vault key named XDR_CLIENT_ID is used.",
-    },
-    {
-        "name": "XDR_CLIENT_SECRET",
-        "type": "vaultSecret",
-        "required": False,
-        "description": "Client secret of that app registration. Optional: if empty, the vault key named XDR_CLIENT_SECRET is used.",
-    },
-]
+XDR_VAULT_KEY_NAMES: List[str] = ["XDR_TENANT_ID", "XDR_CLIENT_ID", "XDR_CLIENT_SECRET"]
 
 
 def xdr_params(extra: List[Dict[str, Any]] | None = None) -> List[Dict[str, Any]]:
-    """XDR vault params plus enricher-specific params."""
-    return XDR_VAULT_PARAMS + list(extra or [])
+    """Launch-form params for XDR enrichers — vault keys are resolved by name,
+    so only the extra (non-secret) params appear in the form."""
+    return list(extra or [])

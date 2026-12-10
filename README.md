@@ -10,7 +10,7 @@ network.
 
 ```bash
 make dev-setup   # venv + upstream 1.2.14 packages editable (cloned to .upstream/)
-make test        # 28 tests, client + graph service mocked
+make test        # 30 tests, client + graph service mocked
 ```
 
 ## Enrichers
@@ -29,21 +29,23 @@ a failed query is reported as FAILED, never as "zero logons".
 
 **Vault keys** (per Flowsint user — whoever starts the scan): create
 `XDR_TENANT_ID`, `XDR_CLIENT_ID`, `XDR_CLIENT_SECRET` under **Vault with exactly
-these names** — Flowsint resolves vault entries by param name, so the launch-form
-fields can stay empty (they are optional in the schema). A missing key fails the
-scan as FAILED before any HTTP call, never as "zero logons". Creds come from a
-dedicated app registration with the **Microsoft Graph application permission
-`ThreatHunting.Read.All`** (admin consent; the legacy `AdvancedHunting.Read.All`
-belongs to the Defender API `api.security.microsoft.com`, not Graph) and a
-short-lived secret. If the Flowsint instance is not on corporate infrastructure,
-clear the data-residency implications (tenant creds + login data) with your
-security team first.
+these names**. They are intentionally absent from the launch form (the UI would
+render a vault picker per param and force a manual selection on every run);
+the enricher resolves them by name from the starting user's vault. A missing
+key fails the scan as FAILED before any HTTP call, never as "zero logons".
+Creds come from a dedicated app registration with the **Microsoft Graph
+application permission `ThreatHunting.Read.All`** (admin consent; the legacy
+`AdvancedHunting.Read.All` belongs to the Defender API
+`api.security.microsoft.com`, not Graph) and a short-lived secret. If the
+Flowsint instance is not on corporate infrastructure, clear the
+data-residency implications (tenant creds + login data) with your security
+team first.
 
 ## Layout
 
 ```
 custom/                    # COPY'd into flowsint_enrichers/custom/ inside the image
-├── xdr/                   # MsXdrClient (token + hunting query) + shared vault params
+├── xdr/                   # MsXdrClient (token + hunting query) + vault key-name convention
 └── username/to_devices.py
 tests/                     # pytest; conftest puts the repo root on flowsint_enrichers.__path__
 Dockerfile                 # FROM upstream:1.2.14 + COPY custom/  (editable install → no pip needed)

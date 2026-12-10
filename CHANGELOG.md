@@ -15,8 +15,16 @@ Initial overlay repo (upstream 1.2.14):
   client-credentials token, 429/5xx backoff, one-shot 401 refresh, `XdrError`
   envelope; shared `vaultSecret` params (`XDR_TENANT_ID/_CLIENT_ID/_CLIENT_SECRET`).
 - Overlay `Dockerfile` (upstream image + `COPY custom/`), Makefile, README.
-- 28 tests — mocked client + graph service, incl. end-to-end `execute()` with a
+- 30 tests — mocked client + graph service, incl. end-to-end `execute()` with a
   fake vault (production-style construction).
+
+- **Vault keys no longer appear in the launch form at all.** The UI renders a
+  vault KeySelector for every `vaultSecret` param, which forced a manual
+  selection on every run even though the vault entries are named exactly like
+  the params. The three `XDR_*` params were removed from the schema; the
+  enricher resolves them by key name directly against the starting user's
+  vault (`Vault.get_secret` supports name lookup). Pre-flight validation and
+  the FAILED-not-zero-logons behavior are unchanged.
 
 Fixed after the first live test on the deployment (flowsint 1.2.14):
 
@@ -30,7 +38,8 @@ Fixed after the first live test on the deployment (flowsint 1.2.14):
   the Graph app permission **`ThreatHunting.Read.All`** (admin consent);
   `AdvancedHunting.Read.All` belongs to the legacy Defender API.
 - **Vault keys auto-resolve by name** — `XDR_TENANT_ID`/`XDR_CLIENT_ID`/
-  `XDR_CLIENT_SECRET` are now `required: False` in the schema (the UI form no
+  `XDR_CLIENT_SECRET` are now `required: False` in the schema (superseded by the
+  entry above; the UI form no
   longer forces a selection on every launch; Flowsint's `resolve_params` falls
   back to the vault entry named like the param). The enricher validates the
   resolved values pre-flight: missing keys are reported as FAILED with
