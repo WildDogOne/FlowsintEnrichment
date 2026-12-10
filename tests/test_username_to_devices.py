@@ -100,8 +100,10 @@ def test_query_aggregates_and_matches_case_variants():
     assert 'let target = "svc-example";' in query
     assert "DeviceLogonEvents" in query
     assert "ago(30d)" in query
-    assert 'endswith "\\\\" + target' in query  # domain\\user and machine\\user variants
-    assert 'startswith target + "@"' in query  # UPN variants
+    # domain\\user and machine\\user variants — strcat, not `+` (KQL `+` is arithmetic)
+    assert 'endswith strcat("\\\\", target)' in query
+    # AccountUpn does not exist in the DeviceLogonEvents schema — must not appear.
+    assert "AccountUpn" not in query
     assert "summarize logons=count()" in query
     assert "top 200 by logons desc" in query
     assert "by DeviceName" in query

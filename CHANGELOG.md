@@ -36,6 +36,15 @@ Fixed after the first live test on the deployment (flowsint 1.2.14):
   resolved values pre-flight: missing keys are reported as FAILED with
   "Missing vault key(s): …" before any token/HTTP call, never as zero logons.
 
+Fixed after live KQL probes against the tenant schema (found by probing, not
+from docs — see AGENTS.md directive):
+
+- `username_to_devices` query failed with HTTP 400: KQL string concat requires
+  `strcat()` (`+` is arithmetic → "Arithmetic expression cannot be carried-out
+  between StringBuffer"), and `DeviceLogonEvents` has no `AccountUpn` column in
+  the real schema (referencing it fails the whole query). UPN-style inputs are
+  handled via bare-username extraction against `AccountName` instead.
+
 Fixed during pre-release review against upstream v1.2.14:
 
 - Inject `params_schema` via `__init__` override + `required_params() → True` —

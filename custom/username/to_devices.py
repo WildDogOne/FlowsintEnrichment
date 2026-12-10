@@ -34,17 +34,18 @@ MAX_RETENTION_DAYS = 30
 # Stay below the ~45 hunting calls/min tenant limit when scanning many usernames.
 MIN_QUERY_INTERVAL_SECONDS = 1.5
 
-# KQL needs the two-character sequence \\" (one literal backslash in the query),
-# hence the raw string — a normal literal would collapse it and break parsing.
-# Note: AccountUpn is not in Microsoft's documented DeviceLogonEvents columns
-# but exists in real tenant data (often empty for on-prem-only accounts). It
-# only adds UPN matches on top of the AccountName clauses, so an empty column
-# costs nothing.
+# KQL specifics, all verified live against the tenant schema:
+# - \\" is the two-character escape for one literal backslash; the template is
+#   a raw string so Python does not collapse it.
+# - string concat must use strcat(); `+` is arithmetic in KQL and fails with
+#   "Arithmetic expression cannot be carried-out between StringBuffer".
+# - DeviceLogonEvents has NO AccountUpn column in this schema (AccountDomain/
+#   AccountName/AccountSid only) — referencing it 400s the whole query. UPN
+#   inputs are handled by extracting the bare username instead.
 QUERY_TEMPLATE = r"""DeviceLogonEvents
 | where Timestamp > ago({days}d)
 | where tolower(AccountName) == target
-     or tolower(AccountName) endswith "\\" + target
-     or tolower(AccountUpn) startswith target + "@"
+     or tolower(AccountName) endswith strcat("\\", target)
 {logon_filter}| summarize logons=count(), first_logon=min(Timestamp), last_logon=max(Timestamp), logon_types=make_set(LogonType, 5) by DeviceName
 | top {top} by logons desc
 | project DeviceName, logons, first_logon, last_logon, logon_types"""
