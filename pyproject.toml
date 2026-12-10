@@ -1,0 +1,15 @@
+[project]
+name = "flowsint-enrichment"
+version = "0.1.0"
+description = "Custom enrichers for Flowsint (overlay image, not a published package)"
+# Upstream 1.2.14 packages require >=3.12; the api image runs 3.12.
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "strict"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"

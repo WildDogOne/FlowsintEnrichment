@@ -1,0 +1,276 @@
+from unittest.mock import MagicMock
+
+import pytest
+
+from flowsint_enrichers import ENRICHER_REGISTRY
+from flowsint_enrichers.custom.username.to_devices import UsernameToDevicesEnricher
+from flowsint_types.device import Device
+from flowsint_types.username import Username
+
+SAMPLE_ROWS = [
+    {
+        "DeviceName": "PC01.corp.example",
+        "logons": 42,
+        "first_logon": "2026-11-12T08:00:00Z",
+        "last_logon": "2026-12-09T17:30:00Z",
+        "logon_types": ["Interactive", "Network"],
+    },
+    {
+        "DeviceName": "srv-backup01",
+        "logons": 7,
+        "first_logon": "2026-11-20T02:00:00Z",
+        "last_logon": "2026-11-25T02:00:00Z",
+        "logon_types": ["Service"],
+    },
+]
+
+
+class FakeClient:
+    """Stands in for MsXdrClient; records queries, replays canned rows."""
+
+    def __init__(self, rows=None, error=None):
+        self.rows = rows if rows is not None else SAMPLE_ROWS
+        self.error = error
+        self.queries = []
+
+    def __call__(self, tenant_id, client_id, client_secret):
+        return self
+
+    def hunting_query(self, query):
+        self.queries.append(query)
+        if self.error:
+            raise self.error
+        return self.rows
+
+
+def make_enricher(**params):
+    base = {
+        "XDR_TENANT_ID": "tenant",
+        "XDR_CLIENT_ID": "client",
+        "XDR_CLIENT_SECRET": "secret",
+    }
+    base.update(params)
+    return UsernameToDevicesEnricher(
+        sketch_id="test-sketch", scan_id="test-scan", params=base, graph_service=MagicMock()
+    )
+
+
+# ---------------------------------------------------------------------------
+# Registry + metadata (upstream test pattern)
+# ---------------------------------------------------------------------------
+def test_enricher_is_registered():
+    enricher = ENRICHER_REGISTRY.get_enricher("username_to_devices", "s", "s")
+    assert enricher.name() == "username_to_devices"
+
+
+def test_metadata():
+    assert UsernameToDevicesEnricher.category() == "Username"
+    assert UsernameToDevicesEnricher.key() == "value"
+    assert UsernameToDevicesEnricher.input_schema()["type"] == "Username"
+    assert UsernameToDevicesEnricher.output_schema()["type"] == "Device"
+
+
+def test_params_schema_declares_vault_secrets():
+    names = {p["name"] for p in UsernameToDevicesEnricher.get_params_schema()}
+    assert {"XDR_TENANT_ID", "XDR_CLIENT_ID", "XDR_CLIENT_SECRET", "days", "max_devices"} <= names
+
+
+# ---------------------------------------------------------------------------
+# Query building
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "raw,bare",
+    [
+        ("svc-example", "svc-example"),
+        (r"CORP\svc-example", "svc-example"),
+        ("svc-example@corp.example", "svc-example"),
+        (r"PC01\LocalAdmin", "LocalAdmin"),
+    ],
+)
+def test_bare_username_extraction(raw, bare):
+    assert UsernameToDevicesEnricher._bare_username(raw) == bare
+
+
+def test_query_aggregates_and_matches_case_variants():
+    query = UsernameToDevicesEnricher._build_query("Svc-Example", days=30, top=200, logon_filter="")
+    assert 'let target = "svc-example";' in query
+    assert "DeviceLogonEvents" in query
+    assert "ago(30d)" in query
+    assert 'endswith "\\\\" + target' in query  # domain\\user and machine\\user variants
+    assert 'startswith target + "@"' in query  # UPN variants
+    assert "summarize logons=count()" in query
+    assert "top 200 by logons desc" in query
+    assert "by DeviceName" in query
+
+
+def test_query_injects_logon_type_filter():
+    from flowsint_enrichers.custom.username.to_devices import LOGON_TYPE_FILTERS
+
+    query = UsernameToDevicesEnricher._build_query(
+        "user", days=7, top=10, logon_filter=LOGON_TYPE_FILTERS["interactive"]
+    )
+    assert '| where LogonType == "Interactive"' in query
+
+
+def test_query_escapes_injection():
+    query = UsernameToDevicesEnricher._build_query('a"; | where x == "b', 30, 200, "")
+    assert '\\"' in query  # quote escaped inside the literal
+
+
+# ---------------------------------------------------------------------------
+# scan() — client mocked, no network
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_scan_returns_devices_and_stores_rows(monkeypatch):
+    fake = FakeClient()
+    monkeypatch.setattr(
+        "flowsint_enrichers.custom.username.to_devices.MsXdrClient", fake
+    )
+    enricher = make_enricher()
+
+    results = await enricher.scan([Username(value=r"CORP\svc-example")])
+
+    assert len(results) == 2
+    assert all(isinstance(d, Device) for d in results)
+    # device_id normalized to lowercase (primary key / dedup).
+    assert results[0].device_id == "pc01.corp.example"
+    assert results[0].source == "Defender XDR"
+    assert results[0].first_seen == "2026-11-12T08:00:00Z"
+    assert results[0].logon_count == 42
+    assert results[0].logon_types == "Interactive, Network"
+    assert fake.queries and "svc-example" in fake.queries[0]
+
+
+@pytest.mark.asyncio
+async def test_scan_survives_client_error(monkeypatch):
+    from flowsint_enrichers.custom.xdr.client import XdrError
+
+    fake = FakeClient(error=XdrError("boom"))
+    monkeypatch.setattr(
+        "flowsint_enrichers.custom.username.to_devices.MsXdrClient", fake
+    )
+    enricher = make_enricher()
+
+    results = await enricher.scan([Username(value="ghostuser")])
+    assert results == []
+    # None (failed query) must stay distinct from [] (genuine zero hits).
+    assert enricher._logons["ghostuser"] is None
+
+
+def test_postprocess_distinguishes_failure_from_zero_hits():
+    graph = MagicMock()
+    enricher = UsernameToDevicesEnricher(
+        sketch_id="test-sketch",
+        scan_id="test-scan",
+        params={"XDR_TENANT_ID": "t", "XDR_CLIENT_ID": "c", "XDR_CLIENT_SECRET": "s"},
+        graph_service=graph,
+    )
+    failed = Username(value="ghostuser")
+    dormant = Username(value="dormant-user")
+    enricher._logons = {failed.value: None, dormant.value: []}
+
+    enricher.postprocess([], [failed, dormant])
+
+    logged = [c.args[0] for c in graph.log_graph_message.call_args_list]
+    assert any("FAILED" in m and "ghostuser" in m for m in logged)
+    assert any("No XDR logons" in m and "dormant-user" in m for m in logged)
+
+
+# ---------------------------------------------------------------------------
+# Full execute() through the production wiring (registry-style construction:
+# vault + params, no params_schema argument) — this is what caught the
+# params_schema-not-injected bug.
+# ---------------------------------------------------------------------------
+class FakeVault:
+    def get_secret(self, key):
+        return {
+            "XDR_TENANT_ID": "tenant",
+            "XDR_CLIENT_ID": "client",
+            "XDR_CLIENT_SECRET": "secret",
+        }.get(key)
+
+
+@pytest.mark.asyncio
+async def test_execute_resolves_vault_secrets_and_writes_graph(monkeypatch):
+    fake = FakeClient()
+    monkeypatch.setattr(
+        "flowsint_enrichers.custom.username.to_devices.MsXdrClient", fake
+    )
+    graph = MagicMock()
+    # Exactly how tasks/enricher.py constructs it: vault + raw params,
+    # NO params_schema.
+    enricher = UsernameToDevicesEnricher(
+        sketch_id="test-sketch",
+        scan_id="test-scan",
+        vault=FakeVault(),
+        params={"days": "14"},
+        graph_service=graph,
+    )
+
+    results = await enricher.execute([Username(value=r"CORP\svc-example")])
+
+    assert len(results) == 2
+    assert fake.queries and "svc-example" in fake.queries[0]
+    assert "ago(14d)" in fake.queries[0]  # vault-resolved params survive async_init
+    assert graph.create_relationship.call_count == 2
+    assert graph.flush.called
+
+
+@pytest.mark.asyncio
+async def test_scan_bounds_params(monkeypatch):
+    fake = FakeClient(rows=[])
+    monkeypatch.setattr(
+        "flowsint_enrichers.custom.username.to_devices.MsXdrClient", fake
+    )
+    enricher = make_enricher(days="9999", max_devices="0")
+
+    await enricher.scan([Username(value="u1")])
+    query = fake.queries[0]
+    assert "ago(30d)" in query  # capped at Defender retention
+    assert "top 1 by logons desc" in query  # floor at 1
+
+
+# ---------------------------------------------------------------------------
+# postprocess() — graph service mocked
+# ---------------------------------------------------------------------------
+def test_postprocess_creates_nodes_and_logged_on_to_edges():
+    graph = MagicMock()
+    enricher = UsernameToDevicesEnricher(
+        sketch_id="test-sketch",
+        scan_id="test-scan",
+        params={"XDR_TENANT_ID": "t", "XDR_CLIENT_ID": "c", "XDR_CLIENT_SECRET": "s"},
+        graph_service=graph,
+    )
+    username = Username(value=r"CORP\svc-example")
+    enricher._logons = {username.value: SAMPLE_ROWS}
+
+    enricher.postprocess([], [username])
+
+    created = [call.kwargs["node_obj"] for call in graph.create_node_from_flowsint_type.call_args_list]
+    assert any(isinstance(n, Username) for n in created)
+    devices = [n for n in created if isinstance(n, Device)]
+    assert {d.device_id for d in devices} == {"pc01.corp.example", "srv-backup01"}
+
+    rel_calls = graph.create_relationship.call_args_list
+    assert len(rel_calls) == 2
+    for call in rel_calls:
+        assert call.kwargs["rel_label"] == "LOGGED_ON_TO"
+        assert isinstance(call.kwargs["from_obj"], Username)
+        assert isinstance(call.kwargs["to_obj"], Device)
+
+
+def test_postprocess_logs_negative_result():
+    graph = MagicMock()
+    enricher = UsernameToDevicesEnricher(
+        sketch_id="test-sketch",
+        scan_id="test-scan",
+        params={"XDR_TENANT_ID": "t", "XDR_CLIENT_ID": "c", "XDR_CLIENT_SECRET": "s"},
+        graph_service=graph,
+    )
+    username = Username(value="dormant-user")  # dormant account, expected zero hits
+    enricher._logons = {username.value: []}
+
+    enricher.postprocess([], [username])
+
+    logged = [c.args[0] for c in graph.log_graph_message.call_args_list]
+    assert any("No XDR logons" in m for m in logged)

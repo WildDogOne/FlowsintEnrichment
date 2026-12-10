@@ -1,0 +1,57 @@
+"""Test wiring: make the repo's `custom/` tree importable as `flowsint_enrichers.custom`.
+
+In production the Dockerfile copies this directory into the installed
+flowsint_enrichers package; locally we append the repo root to the package's
+__path__ so `flowsint_enrichers.custom.*` resolves identically in tests.
+"""
+
+import os
+from pathlib import Path
+
+# flowsint_core.core.auth raises at import time without AUTH_SECRET
+# (upstream dev flow generates one into .env via `make setup`).
+os.environ.setdefault("AUTH_SECRET", "test-secret-not-used-anywhere")
+os.environ.setdefault("REDIS_URL", "redis://127.0.0.1:6379/0")
+
+import flowsint_enrichers  # noqa: E402
+import pytest  # noqa: E402
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def pytest_configure(config):
+    repo_root = str(REPO_ROOT)
+    if repo_root not in flowsint_enrichers.__path__:
+        flowsint_enrichers.__path__.append(repo_root)
+
+
+@pytest.fixture(autouse=True)
+def dummy_neo4j_env(monkeypatch):
+    """The GraphService singleton requires credentials at construction, but the
+    driver connects lazily — dummy values keep tests self-contained."""
+    monkeypatch.setenv("NEO4J_URI_BOLT", "bolt://127.0.0.1:7687")
+    monkeypatch.setenv("NEO4J_USERNAME", "neo4j")
+    monkeypatch.setenv("NEO4J_PASSWORD", "test-password")
+
+
+@pytest.fixture(autouse=True)
+def no_celery_emit(monkeypatch):
+    """Logger.info/error would push celery tasks; swallow them."""
+    monkeypatch.setattr(
+        "flowsint_core.core.logger.emit_event_task.delay", lambda *a, **k: None
+    )
+
+
+@pytest.fixture(autouse=True)
+def mock_enricher_logger(monkeypatch):
+    """The real Logger batches rows into Postgres on shutdown; mock the
+    references our code and the base class imported directly (upstream does
+    the same via its TestLogger)."""
+    from unittest.mock import MagicMock
+
+    from flowsint_core.core import enricher_base
+
+    from flowsint_enrichers.custom.username import to_devices
+
+    monkeypatch.setattr(to_devices, "Logger", MagicMock())
+    monkeypatch.setattr(enricher_base, "Logger", MagicMock())
