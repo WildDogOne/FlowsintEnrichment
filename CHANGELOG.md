@@ -26,6 +26,27 @@ Initial overlay repo (upstream 1.2.14):
   vault (`Vault.get_secret` supports name lookup). Pre-flight validation and
   the FAILED-not-zero-logons behavior are unchanged.
 
+Added (verified live against the tenant's TVM data):
+
+- **`cve_to_devices`** enricher — input is the custom entity type `cve`
+  (required field `cve_id`); one aggregated `DeviceTvmSoftwareVulnerabilities`
+  query per CVE (`CveId =~`, summarize by device, `take` cap — a single common
+  CVE has tens of thousands of raw rows) plus a `join kind=leftouter` against
+  `DeviceTvmSoftwareVulnerabilitiesKB` for CVSS score and exploit availability.
+  Output: `Device` nodes + `CVE -[AFFECTS]-> Device` edges; severity/CVSS/
+  exploit stamped onto the CVE node (only when the query returned evidence),
+  affected software/versions/KB ids and OS version onto the Device nodes.
+  State table — no time-window param (`TimeGenerated` does not exist there
+  and 400s the query); Graph's parser also rejects bare `sort` — the query
+  uses `sort by`. `Cve` type class deliberately not registered in
+  `TYPE_REGISTRY` (would shadow the DB custom type). Create CVE nodes with
+  the canonical uppercase id (nodeLabel is the MERGE key; the UI stores what
+  is typed). Upstream 1.2.14 shows no enrichers in the context menu of
+  custom-type nodes — launch via flow or direct API.
+- **`custom/xdr/vault.py`** — shared vault-credential resolution + missing-key
+  pre-flight, now used by both XDR enrichers (behavior unchanged).
+- 52 tests (17 new for cve_to_devices).
+
 Fixed after the first live test on the deployment (flowsint 1.2.14):
 
 - **Hunting endpoint was wrong** — `/v1.0/security/hunting/query` does not exist

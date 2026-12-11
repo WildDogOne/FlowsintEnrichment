@@ -10,7 +10,7 @@ network.
 
 ```bash
 make dev-setup   # venv + upstream 1.2.14 packages editable (cloned to .upstream/)
-make test        # 30 tests, client + graph service mocked
+make test        # 52 tests, client + graph service mocked
 ```
 
 ## Enrichers
@@ -18,6 +18,7 @@ make test        # 30 tests, client + graph service mocked
 | Name | Graph result | Method |
 |---|---|---|
 | `username_to_devices` | `Username` → `Device` + `LOGGED_ON_TO` | one aggregated `DeviceLogonEvents` hunting query per username (never raw rows) |
+| `cve_to_devices` | `CVE` → `Device` + `AFFECTS` | one aggregated `DeviceTvmSoftwareVulnerabilities` query per CVE + leftouter join to the TVM KB (CVSS, exploit availability) |
 
 **`username_to_devices` params:** `days` (default 30, hard-capped at Defender's
 30-day retention), `max_devices` (200, keeps chatty service accounts out of the
@@ -26,6 +27,27 @@ graph), `logon_types` (all / interactive / interactive+remote).
 Handles `DOMAIN\user`, `MACHINE\user`, UPN and case variants; normalizes
 `device_id` to lowercase (it is the MERGE key — variants would duplicate nodes);
 a failed query is reported as FAILED, never as "zero logons".
+
+**`cve_to_devices` params:** `max_devices` (200 — one common CVE can have tens of
+thousands of raw vulnerability rows, everything is aggregated per device
+server-side). No time-window param: `DeviceTvmSoftwareVulnerabilities` is a
+state table (no `TimeGenerated`), rows reflect the current TVM snapshot.
+
+Input is the **custom entity type `cve`** (required field `cve_id`). CVE ids are
+normalized to uppercase (node identity is label + `nodeLabel`), **so create CVE
+nodes with the canonical uppercase id** — the add-node dialog stores whatever
+was typed, and a lowercase `cve-2021-34527` node would get a duplicate
+uppercase node from the enricher with the edges on the duplicate. CVSS score,
+exploit availability and rolled-up severity are stamped onto the CVE node
+itself (only when the query actually returned evidence), affected software/
+versions/KB ids and OS version onto the `Device` nodes. A failed query is
+FAILED, never "zero affected devices".
+
+> ⚠️ **Upstream 1.2.14 limitation:** the node context menu of a *custom-type*
+> node lists **no enrichers at all** (`enricher_service.get_enrichers` returns
+> `[]` when the category matches a published custom type). Launch
+> `cve_to_devices` from a **flow** (flow editor lists all enrichers) or via
+> `POST /api/enrichers/cve_to_devices/launch` with the CVE node ids.
 
 **Vault keys** (per Flowsint user — whoever starts the scan): create
 `XDR_TENANT_ID`, `XDR_CLIENT_ID`, `XDR_CLIENT_SECRET` under **Vault with exactly
@@ -45,7 +67,8 @@ team first.
 
 ```
 custom/                    # COPY'd into flowsint_enrichers/custom/ inside the image
-├── xdr/                   # MsXdrClient (token + hunting query) + vault key-name convention
+├── xdr/                   # MsXdrClient (token + hunting query) + vault key convention + shared cred resolver
+├── cve/                   # Cve type class (mirrors the `cve` custom entity type) + cve_to_devices
 └── username/to_devices.py
 tests/                     # pytest; conftest puts the repo root on flowsint_enrichers.__path__
 Dockerfile                 # FROM upstream:1.2.14 + COPY custom/  (editable install → no pip needed)
@@ -79,5 +102,7 @@ kubectl -n flowsint logs deploy/celery -c celery | grep -i "failed to import"
 ## Smoke test
 
 On a throwaway sketch: an **active** service account → a fan of `LOGGED_ON_TO`
-edges; a **dormant** one → zero hits with the "No XDR logons …" message. Delete the
-sketch afterwards.
+edges; a **dormant** one → zero hits with the "No XDR logons …" message. For
+`cve_to_devices`: a CVE known to hit your estate (check the TVM dashboard) →
+`AFFECTS` fan-out with CVSS/exploit on the CVE node; an unknown CVE → "No
+affected devices …" message. Delete the sketch afterwards.

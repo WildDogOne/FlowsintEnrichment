@@ -51,7 +51,9 @@ def mock_enricher_logger(monkeypatch):
 
     from flowsint_core.core import enricher_base
 
-    from flowsint_enrichers.custom.username import to_devices
+    from flowsint_enrichers.custom.cve import to_devices as cve_to_devices
+    from flowsint_enrichers.custom.username import to_devices as username_to_devices
+    from flowsint_enrichers.custom.xdr import vault
 
-    monkeypatch.setattr(to_devices, "Logger", MagicMock())
-    monkeypatch.setattr(enricher_base, "Logger", MagicMock())
+    for module in (username_to_devices, cve_to_devices, vault, enricher_base):
+        monkeypatch.setattr(module, "Logger", MagicMock())

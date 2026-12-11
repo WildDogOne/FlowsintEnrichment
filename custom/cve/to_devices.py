@@ -1,0 +1,303 @@
+"""[Microsoft Defender XDR] Devices affected by a CVE (DeviceTvmSoftwareVulnerabilities).
+
+Runs one aggregated KQL query per CVE: case-insensitive `CveId =~` match,
+summarized per device server-side (a single common CVE can have tens of
+thousands of raw rows in this tenant — verified live), plus a
+`join kind=leftouter` against DeviceTvmSoftwareVulnerabilitiesKB which adds
+CVSS score and exploit availability without a second round-trip.
+
+Adds one `Device` node per affected device plus a `CVE -[AFFECTS]-> Device`
+edge, and writes the KB metadata (severity/CVSS/exploit) back onto the CVE
+node itself.
+
+Caveats baked into the query, all verified live against the tenant schema:
+- DeviceTvmSoftwareVulnerabilities is a STATE table — it has no
+  TimeGenerated column (referencing it 400s the query), so there is no
+  time-window param; rows reflect the current TVM snapshot.
+- The column is `CveId` (not `CVEID`); KQL identifiers are case-sensitive.
+- The Graph hunting endpoint rejects word-form operators (`eq` -> 400) AND
+  bare `sort` ("Expected: by") — comparisons use == / =~, sorting uses `sort by`.
+- leftouter join keeps device rows even when the KB has no entry for the
+  CVE (cvss/exploit then stay empty).
+- Input nodes are the custom entity type `cve` (required field `cve_id`).
+  Upstream 1.2.14 shows NO enrichers in the context menu of custom-type
+  nodes (enricher_service.get_enrichers returns [] for published custom
+  types) — launch via a flow or POST /api/enrichers/cve_to_devices/launch.
+"""
+
+import time
+from typing import Any, Dict, List, Optional
+
+from flowsint_core.core.enricher_base import Enricher
+from flowsint_core.core.logger import Logger
+from flowsint_enrichers.registry import flowsint_enricher
+from flowsint_types.device import Device
+
+from ..cve.cve_type import Cve
+from ..xdr.client import MsXdrClient, XdrError, kql_str
+from ..xdr.params import xdr_params
+from ..xdr.vault import (
+    missing_vault_keys,
+    missing_vault_keys_message,
+    resolve_xdr_creds,
+)
+
+# Stay below the ~45 hunting calls/min tenant limit when scanning many CVEs.
+MIN_QUERY_INTERVAL_SECONDS = 1.5
+
+# Severity ranking for the roll-up written back onto the CVE node.
+SEVERITY_RANK = {"Informational": 0, "Low": 1, "Medium": 2, "High": 3, "Critical": 4}
+
+QUERY_TEMPLATE = r"""let target = {target};
+let hits = DeviceTvmSoftwareVulnerabilities | where CveId =~ target;
+let kb = DeviceTvmSoftwareVulnerabilitiesKB | where CveId =~ target | project CveId, CvssScore, IsExploitAvailable;
+hits | join kind=leftouter (kb) on CveId
+| summarize sev=make_set(VulnerabilitySeverityLevel, 5), products=make_set(SoftwareName, 10), versions=make_set(SoftwareVersion, 10), kb_ids=make_set(RecommendedSecurityUpdateId, 10), cvss=any(CvssScore), exploit=any(IsExploitAvailable), osv=any(OSVersion) by DeviceName, OSPlatform
+| project DeviceName, OSPlatform, osv, sev, products, versions, kb_ids, cvss, exploit
+| sort by DeviceName asc
+| take {top}"""
+
+
+@flowsint_enricher
+class CveToDevicesEnricher(Enricher):
+    """[Microsoft Defender XDR] Find which devices are affected by a CVE."""
+
+    InputType = Cve
+    OutputType = Device
+
+    def __init__(
+        self,
+        sketch_id: Optional[str] = None,
+        scan_id: Optional[str] = None,
+        vault=None,
+        params: Optional[Dict[str, Any]] = None,
+        graph_service=None,
+    ):
+        # Production instantiates enrichers through the registry WITHOUT
+        # params_schema; upstream param-carrying enrichers inject their own
+        # schema here. Without it async_init() resets params to {}.
+        super().__init__(
+            sketch_id=sketch_id,
+            scan_id=scan_id,
+            params_schema=self.get_params_schema(),
+            vault=vault,
+            params=params,
+            graph_service=graph_service,
+        )
+
+    @classmethod
+    def required_params(cls) -> bool:
+        return False
+
+    @classmethod
+    def name(cls) -> str:
+        return "cve_to_devices"
+
+    @classmethod
+    def category(cls) -> str:
+        # list_by_input_type matches the lowercased InputType class name
+        # ("Cve" -> "cve" == the custom node type key), which is what wires
+        # this enricher to `cve` nodes in flow/API launches.
+        return "Cve"
+
+    @classmethod
+    def key(cls) -> str:
+        return "cve_id"
+
+    @classmethod
+    def icon(cls) -> Optional[str]:
+        return "bug"
+
+    @classmethod
+    def get_params_schema(cls) -> List[Dict[str, Any]]:
+        return xdr_params(
+            [
+                {
+                    "name": "max_devices",
+                    "type": "number",
+                    "required": False,
+                    "default": "200",
+                    "description": "Max affected devices per CVE (alphabetical). A common CVE can affect thousands of devices.",
+                },
+            ]
+        )
+
+    async def scan(self, data: List[InputType]) -> List[OutputType]:  # noqa: F821
+        top = self._bounded_int("max_devices", default=200, low=1, high=1000)
+
+        # Rows per CVE; postprocess() turns them into nodes/edges.
+        # None marks a failed query (distinct from a genuine zero-hit list).
+        self._vulns: Dict[str, Optional[List[Dict[str, Any]]]] = {}
+        # KB roll-up per CVE (severity/cvss/exploit) for the CVE node itself.
+        self._kb_meta: Dict[str, Dict[str, Any]] = {}
+        results: List[OutputType] = []  # noqa: F821
+
+        # Pre-flight: vault keys resolve by name, NOT from the launch form;
+        # validate before ANY token/HTTP call so a misconfigured vault is
+        # reported as FAILED, not zero affected devices.
+        creds = resolve_xdr_creds(
+            self.sketch_id, self.vault, self.get_secret, "cve_to_devices"
+        )
+        missing = missing_vault_keys(creds)
+        if missing:
+            msg = missing_vault_keys_message(missing)
+            Logger.error(self.sketch_id, {"message": f"cve_to_devices: {msg}"})
+            self.log_graph_message(f"cve_to_devices FAILED: {msg}")
+            for cve in data:
+                self._vulns[cve.cve_id] = None
+            return results
+
+        client = MsXdrClient(
+            creds["XDR_TENANT_ID"], creds["XDR_CLIENT_ID"], creds["XDR_CLIENT_SECRET"]
+        )
+
+        for index, cve in enumerate(data):
+            if not cve.is_well_formed:
+                Logger.error(
+                    self.sketch_id,
+                    {"message": f"cve_to_devices: '{cve.cve_id}' is not a well-formed CVE id (expected CVE-YYYY-NNNN)."},
+                )
+                self._vulns[cve.cve_id] = None
+                continue
+
+            try:
+                rows: Optional[List[Dict[str, Any]]] = client.hunting_query(
+                    self._build_query(cve.cve_id, top)
+                )
+            except XdrError as e:
+                Logger.error(
+                    self.sketch_id,
+                    {"message": f"cve_to_devices: hunting query failed for '{cve.cve_id}': {e}"},
+                )
+                rows = None
+
+            self._vulns[cve.cve_id] = rows
+            self._kb_meta[cve.cve_id] = self._roll_up_kb_meta(rows)
+            for row in rows or []:
+                device = self._to_device(row, cve.cve_id)
+                if device:
+                    results.append(device)
+
+            if index < len(data) - 1:
+                time.sleep(MIN_QUERY_INTERVAL_SECONDS)
+
+        return results
+
+    def postprocess(
+        self, results: List[OutputType], input_data: Optional[List[InputType]] = None  # noqa: F821
+    ) -> List[OutputType]:
+        """Create Device nodes and AFFECTS edges per searched CVE."""
+        vulns: Dict[str, Optional[List[Dict[str, Any]]]] = getattr(self, "_vulns", {})
+        kb_meta: Dict[str, Dict[str, Any]] = getattr(self, "_kb_meta", {})
+
+        for cve in input_data or []:
+            rows = vulns.get(cve.cve_id)
+            meta = kb_meta.get(cve.cve_id) or {}
+            # Re-MERGE the input CVE node (identity: label + nodeLabel). The
+            # KB roll-up + source are only stamped when there is actual XDR
+            # evidence — a FAILED or zero-hit scan must not rewrite the
+            # user's node as sourced from Defender XDR.
+            cve_node = self._with_kb_meta(cve, meta) if rows else cve
+            self.create_node(cve_node)
+
+            if rows is None:
+                self.log_graph_message(
+                    f"XDR hunting query FAILED for '{cve.cve_id}' — "
+                    "no statement about affected devices (see worker log for the error)."
+                )
+                continue
+            if not rows:
+                self.log_graph_message(
+                    f"No affected devices for '{cve.cve_id}' in the tenant's TVM data."
+                )
+                continue
+
+            for row in rows:
+                device = self._to_device(row, cve.cve_id)
+                if not device:
+                    continue
+                self.create_node(device)
+                self.create_relationship(cve_node, device, "AFFECTS")
+                detail = ", ".join(
+                    part
+                    for part in (
+                        device.xdr_affected_products,
+                        device.xdr_vuln_severity,
+                        f"KB {device.xdr_kb_ids}" if device.xdr_kb_ids else None,
+                    )
+                    if part
+                )
+                self.log_graph_message(
+                    f"{cve.cve_id} affects {device.device_id}"
+                    + (f" ({detail})." if detail else ".")
+                )
+
+        return results
+
+    # -- helpers -----------------------------------------------------------
+
+    @staticmethod
+    def _build_query(cve_id: str, top: int) -> str:
+        # `let` must come first; keep the target literal out of f-string interpolation.
+        return QUERY_TEMPLATE.format(target=kql_str(cve_id), top=top)
+
+    @staticmethod
+    def _roll_up_kb_meta(rows: Optional[List[Dict[str, Any]]]) -> Dict[str, Any]:
+        """Aggregate the per-device KB columns into one roll-up for the CVE node."""
+        if not rows:
+            return {}
+        severities = [s for row in rows for s in (row.get("sev") or []) if s]
+        meta: Dict[str, Any] = {}
+        if severities:
+            meta["severity"] = max(severities, key=lambda s: SEVERITY_RANK.get(s, -1))
+        for key, column in (("cvss_score", "cvss"), ("exploit_available", "exploit")):
+            values = [row.get(column) for row in rows if row.get(column) is not None]
+            if values:
+                meta[key] = any(values) if key == "exploit_available" else str(values[0])
+        return meta
+
+    @staticmethod
+    def _with_kb_meta(cve: Cve, meta: Dict[str, Any]) -> Cve:
+        data = cve.model_dump(exclude={"nodeLabel"}, exclude_none=True)
+        data.update(meta, source="Defender XDR")
+        return Cve(**data)
+
+    @staticmethod
+    def _to_device(row: Dict[str, Any], cve_id: str) -> Optional[Device]:
+        # Normalize to lowercase FQDN, otherwise every case variant becomes a
+        # duplicate Device node (nodeLabel/device_id is the MERGE key and must
+        # match what username_to_devices wrote).
+        device_id = str(row.get("DeviceName") or "").strip().lower()
+        if not device_id:
+            return None
+
+        products = [str(p) for p in (row.get("products") or []) if p]
+        versions = [str(v) for v in (row.get("versions") or []) if v]
+        kb_ids = [str(k) for k in (row.get("kb_ids") or []) if k]
+        severities = [str(s) for s in (row.get("sev") or []) if s]
+
+        return Device(
+            device_id=device_id,
+            os=str(row.get("OSPlatform") or "") or None,
+            os_version=str(row.get("osv") or "") or None,
+            source="Defender XDR",
+            # Device has no fields for TVM detail in 1.2.14; FlowsintType
+            # allows extra properties, so they ride along on the node.
+            affected_by_cve=cve_id,
+            xdr_affected_products=", ".join(products) or None,
+            xdr_affected_versions=", ".join(versions) or None,
+            xdr_kb_ids=", ".join(kb_ids) or None,
+            xdr_vuln_severity=", ".join(severities) or None,
+        )
+
+    def _bounded_int(self, name: str, default: int, low: int, high: int) -> int:
+        raw = self.params.get(name, default)
+        try:
+            value = int(str(raw))
+        except (TypeError, ValueError):
+            value = default
+        return max(low, min(value, high))
+
+
+InputType = CveToDevicesEnricher.InputType
+OutputType = CveToDevicesEnricher.OutputType

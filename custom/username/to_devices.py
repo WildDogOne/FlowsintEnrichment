@@ -27,7 +27,12 @@ from flowsint_types.device import Device
 from flowsint_types.username import Username
 
 from ..xdr.client import MsXdrClient, XdrError, kql_str
-from ..xdr.params import XDR_VAULT_KEY_NAMES, xdr_params
+from ..xdr.params import xdr_params
+from ..xdr.vault import (
+    missing_vault_keys,
+    missing_vault_keys_message,
+    resolve_xdr_creds,
+)
 
 # Defender advanced hunting retention.
 MAX_RETENTION_DAYS = 30
@@ -151,27 +156,12 @@ class UsernameToDevicesEnricher(Enricher):
         # force a manual KeySelector pick on every run) — resolve them by name
         # from the starting user's vault, and validate before ANY token/HTTP
         # call so a misconfigured vault is reported as FAILED, not zero logons.
-        creds: Dict[str, Any] = {}
-        for name in XDR_VAULT_KEY_NAMES:
-            value = self.get_secret(name)  # explicit param (test path only: async_init keeps schema fields only)
-            if not value and self.vault is not None:
-                try:
-                    value = self.vault.get_secret(name)
-                except Exception as e:
-                    # e.g. MASTER_VAULT_KEY_V1 unset -> treat as missing key,
-                    # still report FAILED per username instead of a dead scan.
-                    Logger.error(
-                        self.sketch_id,
-                        {"message": f"username_to_devices: vault lookup for '{name}' failed: {e}"},
-                    )
-                    value = None
-            creds[name] = value
-        missing = [name for name, value in creds.items() if not value]
+        creds = resolve_xdr_creds(
+            self.sketch_id, self.vault, self.get_secret, "username_to_devices"
+        )
+        missing = missing_vault_keys(creds)
         if missing:
-            msg = (
-                f"Missing vault key(s): {', '.join(missing)}. "
-                "Create them under Vault with exactly these names."
-            )
+            msg = missing_vault_keys_message(missing)
             Logger.error(self.sketch_id, {"message": f"username_to_devices: {msg}"})
             self.log_graph_message(f"username_to_devices FAILED: {msg}")
             for username in data:
