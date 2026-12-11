@@ -33,7 +33,8 @@ thousands of raw vulnerability rows, everything is aggregated per device
 server-side). No time-window param: `DeviceTvmSoftwareVulnerabilities` is a
 state table (no `TimeGenerated`), rows reflect the current TVM snapshot.
 
-Input is the **custom entity type `cve`** (required field `cve_id`). CVE ids are
+Input is the **`cve` entity type, defined in code** (required field
+`cve_id`). CVE ids are
 normalized to uppercase (node identity is label + `nodeLabel`), **so create CVE
 nodes with the canonical uppercase id** — the add-node dialog stores whatever
 was typed, and a lowercase `cve-2021-34527` node would get a duplicate
@@ -43,11 +44,24 @@ itself (only when the query actually returned evidence), affected software/
 versions/KB ids and OS version onto the `Device` nodes. A failed query is
 FAILED, never "zero affected devices".
 
-> ⚠️ **Upstream 1.2.14 limitation:** the node context menu of a *custom-type*
-> node lists **no enrichers at all** (`enricher_service.get_enrichers` returns
-> `[]` when the category matches a published custom type). Launch
-> `cve_to_devices` from a **flow** (flow editor lists all enrichers) or via
-> `POST /api/enrichers/cve_to_devices/launch` with the CVE node ids.
+The `cve` entity type is **defined in code** (`custom/cve/cve_type.py`,
+`@flowsint_type`) — not a UI-created custom type. Upstream 1.2.14 hides
+Python enrichers in the node context menu whenever the node's type matches a
+published **DB** custom type, so:
+
+- **Rollout order:** deploy the image containing the code registration
+  **before** deleting the old `cve` custom-type row (1.2.14 has no
+  referential check — with only the DB row gone and old processes still
+  running, existing CVE nodes 500 the sketch).
+- While the DB row still exists, `custom/patches/enricher_listing.py`
+  (applied automatically at enricher load, API and worker) restores the
+  context-menu listing. After the DB row is deleted the patch is a no-op.
+- The add-node type picker lists only hardcoded categories + DB custom
+  types, so `custom/patches/type_picker.py` surfaces the code-defined
+  `cve` type there (duplicate-guarded: it shows exactly once before AND
+  after the migration). Paste auto-detection stays unreliable upstream
+  (`Phone.detect` matches `CVE-…` first), so the picker entry is the
+  creation path.
 
 **Vault keys** (per Flowsint user — whoever starts the scan): create
 `XDR_TENANT_ID`, `XDR_CLIENT_ID`, `XDR_CLIENT_SECRET` under **Vault with exactly
@@ -68,7 +82,8 @@ team first.
 ```
 custom/                    # COPY'd into flowsint_enrichers/custom/ inside the image
 ├── xdr/                   # MsXdrClient (token + hunting query) + vault key convention + shared cred resolver
-├── cve/                   # Cve type class (mirrors the `cve` custom entity type) + cve_to_devices
+├── cve/                   # Cve type class (code-defined entity type) + cve_to_devices
+├── patches/               # import-time monkeypatches of upstream behavior (see module docstrings)
 └── username/to_devices.py
 tests/                     # pytest; conftest puts the repo root on flowsint_enrichers.__path__
 Dockerfile                 # FROM upstream:1.2.14 + COPY custom/  (editable install → no pip needed)

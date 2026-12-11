@@ -28,8 +28,8 @@ Initial overlay repo (upstream 1.2.14):
 
 Added (verified live against the tenant's TVM data):
 
-- **`cve_to_devices`** enricher — input is the custom entity type `cve`
-  (required field `cve_id`); one aggregated `DeviceTvmSoftwareVulnerabilities`
+- **`cve_to_devices`** enricher — input is the `cve` entity type (required
+  field `cve_id`); one aggregated `DeviceTvmSoftwareVulnerabilities`
   query per CVE (`CveId =~`, summarize by device, `take` cap — a single common
   CVE has tens of thousands of raw rows) plus a `join kind=leftouter` against
   `DeviceTvmSoftwareVulnerabilitiesKB` for CVSS score and exploit availability.
@@ -38,14 +38,36 @@ Added (verified live against the tenant's TVM data):
   affected software/versions/KB ids and OS version onto the Device nodes.
   State table — no time-window param (`TimeGenerated` does not exist there
   and 400s the query); Graph's parser also rejects bare `sort` — the query
-  uses `sort by`. `Cve` type class deliberately not registered in
-  `TYPE_REGISTRY` (would shadow the DB custom type). Create CVE nodes with
-  the canonical uppercase id (nodeLabel is the MERGE key; the UI stores what
-  is typed). Upstream 1.2.14 shows no enrichers in the context menu of
-  custom-type nodes — launch via flow or direct API.
+  uses `sort by`. Create CVE nodes with the canonical uppercase id
+  (nodeLabel is the MERGE key; the UI stores what is typed).
 - **`custom/xdr/vault.py`** — shared vault-credential resolution + missing-key
   pre-flight, now used by both XDR enrichers (behavior unchanged).
 - 52 tests (17 new for cve_to_devices).
+
+Fixed after deployment testing (the enricher was registered but the UI never
+listed it on CVE nodes — upstream hides Python enrichers for categories that
+match a published DB custom type):
+
+- **`Cve` is now a code-defined entity type** (`@flowsint_type`-registered).
+  `resolve_type` checks `TYPE_REGISTRY` before the DB, so node
+  deserialization survives the operator deleting the old DB custom-type row.
+  **Rollout order: deploy this image BEFORE deleting that row** (1.2.14 has
+  no referential check — old processes + missing row = "Unknown type: cve"
+  breaking whole sketches). During the transition the type pickers may show
+  `cve` twice.
+- **`custom/patches/enricher_listing.py`** — applied at enricher load (API
+  and worker): when upstream's listing short-circuits to `[]` for a
+  category, retries the registry's input-type match. Covers the window
+  while the DB row still exists; no-op afterward. Kept as belt-and-braces.
+- **`custom/patches/type_picker.py`** — upstream's add-node picker lists
+  only hardcoded categories + DB custom types, so after the row deletion
+  `cve` would vanish from the UI. The patch appends code-defined types to
+  the "Custom types" bucket with a duplicate guard (picker shows `cve`
+  exactly once before AND after the migration). `Cve` also gained
+  `detect()`/`from_string()` (type contract), though upstream paste
+  routing still lands on `Phone` (greedy detect, registration order).
+- 62 tests total (pyyaml added to dev-setup deps — import-time requirement
+  of `flowsint_core.core.services`).
 
 Fixed after the first live test on the deployment (flowsint 1.2.14):
 

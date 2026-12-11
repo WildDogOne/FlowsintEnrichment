@@ -1,15 +1,26 @@
-"""CVE entity class matching the published custom entity type `cve`.
+"""CVE entity class — the `cve` entity type defined IN CODE.
 
-The DB custom type (created in the Flowsint UI) has exactly one required
-field, `cve_id`; the write path derives the Neo4j label from
-`__class__.__name__.lower()` == "cve", so the class name must stay `Cve`.
+The write path derives the Neo4j label from `__class__.__name__.lower()` ==
+"cve", so the class name must stay `Cve`.
 
-Deliberately NOT decorated with @flowsint_type: registering it would put
-"cve" into the process-wide TYPE_REGISTRY, where it shadows the DB custom
-type in TypeRegistryService.resolve_type (registry wins over DB) and risks
-duplicate entries in the type pickers. Everything the enricher needs works
-without registration — preprocess() validates input dicts against this
-class directly, and input_schema() derives the type name from the class.
+Registered with @flowsint_type (decision: code-defined type, not a UI-created
+custom type). Consequences, verified against upstream 1.2.14:
+- TypeRegistryService.resolve_type checks TYPE_REGISTRY before the DB, so a
+  published DB custom type named "cve" is shadowed by this class — node
+  deserialization keeps working whether or not the DB row still exists.
+- While the DB custom type row still exists, EnricherService.get_enrichers
+  still short-circuits the node context menu to [] for the category "Cve"
+  (it checks the DB, not the code registry) — custom/patches/
+  enricher_listing.py covers that window; deleting the DB row (operator's
+  side) removes the need for it but does not break anything.
+- Rollout order matters: deploy the image containing this registration
+  BEFORE deleting the DB custom type, otherwise old processes hit
+  "Unknown type: cve" on existing CVE nodes (1.2.14 has no referential
+  check — affected sketches 500).
+- The add-node picker (get_types_list) lists only hardcoded categories +
+  published DB custom types, never code-registered types:
+  custom/patches/type_picker.py surfaces `cve` there with a duplicate
+  guard, so it shows exactly once before AND after the DB row is deleted.
 """
 
 import re
@@ -18,10 +29,12 @@ from typing import Optional, Self
 from pydantic import Field, model_validator
 
 from flowsint_types.flowsint_base import FlowsintType
+from flowsint_types.registry import flowsint_type
 
 CVE_ID_PATTERN = re.compile(r"^CVE-\d{4}-\d{4,7}$")
 
 
+@flowsint_type
 class Cve(FlowsintType):
     """A Common Vulnerabilities and Exposures identifier."""
 
@@ -62,3 +75,16 @@ class Cve(FlowsintType):
     @property
     def is_well_formed(self) -> bool:
         return bool(CVE_ID_PATTERN.match(self.cve_id))
+
+    # Upstream type contract (same pattern as built-in types): detect() marks
+    # this class paste-detectable. NOTE: upstream detect_type() iterates the
+    # registry in registration order and Phone.detect is greedy enough to
+    # match "CVE-..." first, so paste routing still lands on Phone — the
+    # picker entry (patches/type_picker.py) is the reliable creation path.
+    @classmethod
+    def detect(cls, line: str) -> bool:
+        return bool(CVE_ID_PATTERN.match(line.strip()))
+
+    @classmethod
+    def from_string(cls, line: str) -> "Cve":
+        return cls(cve_id=line.strip())

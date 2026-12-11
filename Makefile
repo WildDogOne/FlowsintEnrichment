@@ -15,7 +15,7 @@ dev-setup:
 	./.venv/bin/pip install -U pip pytest pytest-asyncio
 	@test -d $(UPSTREAM_DIR) || git clone --depth 1 --branch v$(FLOWSINT_VERSION) https://github.com/flowsint/flowsint.git $(UPSTREAM_DIR)
 	./.venv/bin/pip install --no-deps -e $(UPSTREAM_DIR)/flowsint-types -e $(UPSTREAM_DIR)/flowsint-core -e $(UPSTREAM_DIR)/flowsint-enrichers
-	./.venv/bin/pip install pydantic requests python-dotenv "python-jose[cryptography]" passlib celery redis fastapi neo4j phonenumbers sqlalchemy "psycopg[binary]" psycopg2-binary email-validator
+	./.venv/bin/pip install pydantic requests python-dotenv pyyaml "python-jose[cryptography]" passlib celery redis fastapi neo4j phonenumbers sqlalchemy "psycopg[binary]" psycopg2-binary email-validator
 	@echo "run: make test"
 
 test:

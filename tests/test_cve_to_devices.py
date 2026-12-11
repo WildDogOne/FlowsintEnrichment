@@ -86,6 +86,16 @@ def test_enricher_is_registered():
     assert enricher.name() == "cve_to_devices"
 
 
+def test_cve_type_is_registered_in_code():
+    """Option 1 (code-defined type): TYPE_REGISTRY must resolve 'cve' to our
+    class — resolve_type checks the registry before the DB, so node
+    deserialization survives deletion of the DB custom-type row."""
+    from flowsint_types import TYPE_REGISTRY
+
+    assert TYPE_REGISTRY.get_lowercase("cve") is Cve
+    assert TYPE_REGISTRY.get("Cve") is Cve
+
+
 def test_metadata():
     assert CveToDevicesEnricher.category() == "Cve"
     assert CveToDevicesEnricher.key() == "cve_id"

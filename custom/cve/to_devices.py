@@ -19,10 +19,13 @@ Caveats baked into the query, all verified live against the tenant schema:
   bare `sort` ("Expected: by") — comparisons use == / =~, sorting uses `sort by`.
 - leftouter join keeps device rows even when the KB has no entry for the
   CVE (cvss/exploit then stay empty).
-- Input nodes are the custom entity type `cve` (required field `cve_id`).
-  Upstream 1.2.14 shows NO enrichers in the context menu of custom-type
-  nodes (enricher_service.get_enrichers returns [] for published custom
-  types) — launch via a flow or POST /api/enrichers/cve_to_devices/launch.
+- Input nodes are the `cve` entity type (required field `cve_id`), defined
+  in code (custom/cve/cve_type.py, @flowsint_type-registered). Upstream
+  1.2.14 additionally hides Python enrichers in the context menu of any
+  node whose type matches a published DB custom type — while the old DB
+  row still exists, custom/patches/enricher_listing.py restores the
+  listing; flows and POST /api/enrichers/cve_to_devices/launch work either
+  way.
 """
 
 import time
