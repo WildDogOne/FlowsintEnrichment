@@ -55,6 +55,7 @@ def mock_enricher_logger(monkeypatch):
     from flowsint_enrichers.custom.device import to_cve as device_to_cve
     from flowsint_enrichers.custom.device import to_users as device_to_users
     from flowsint_enrichers.custom.ip import to_devices as ip_to_devices
+    from flowsint_enrichers.custom.ip import to_geo as ip_to_geo
     from flowsint_enrichers.custom.username import to_devices as username_to_devices
     from flowsint_enrichers.custom.xdr import vault
 
@@ -62,6 +63,7 @@ def mock_enricher_logger(monkeypatch):
         username_to_devices,
         cve_to_devices,
         ip_to_devices,
+        ip_to_geo,
         device_to_users,
         device_to_cve,
         vault,

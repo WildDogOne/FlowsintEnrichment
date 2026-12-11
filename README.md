@@ -10,7 +10,7 @@ network.
 
 ```bash
 make dev-setup   # venv + upstream 1.2.14 packages editable (cloned to .upstream/)
-make test        # 122 tests, client + graph service mocked
+make test        # 139 tests, client + graph service mocked
 ```
 
 ## Enrichers
@@ -22,6 +22,7 @@ make test        # 122 tests, client + graph service mocked
 | `device_to_users` | `Device` → `Username` + `LOGGED_ON_TO` | inverse of `username_to_devices`: same table/query shape, aggregated per account |
 | `device_to_cve` | `Device` → `CVE` + `AFFECTS` | inverse of `cve_to_devices`: same tables/join, aggregated per CVE, highest CVSS first |
 | `ip_to_devices` | `Ip` → `Device` + `CONTACTED` | one aggregated `DeviceNetworkEvents` hunting query per IP — which internal devices actually talked to it (beacons out AND connection attempts in) |
+| `ip_to_geo` | back-fills `country`/`city`/`isp` on the `Ip` node | one aggregated `CloudAppEvents` query per IP — geo/ISP from OUR OWN tenant's M365 telemetry, no third-party geo, no IOC exposure |
 
 **`username_to_devices` params:** `days` (default 30, hard-capped at Defender's
 30-day retention), `max_devices` (200, keeps chatty service accounts out of the
@@ -103,6 +104,13 @@ nodes carry the evidence (`xdr_contact_count`, `xdr_remote_ports`,
 re-MERGEd, never stamped (geo is not evidence from this table). Zero hits are
 reported as a **validated negative** over the window, not silence.
 
+**`ip_to_geo` params:** `days` (30, Defender retention cap). A pure back-fill
+enricher — no new nodes/edges. Stamping is evidence-gated: a field is written
+only when the telemetry shows EXACTLY ONE distinct value (a country mix is
+"roaming", reported in the graph message, not flattened into the node) and
+only if the node's field is still empty (user data always wins). Zero hits
+says "not seen in M365 telemetry" — explicitly not a global negative.
+
 **Vault keys** (per Flowsint user — whoever starts the scan): create
 `XDR_TENANT_ID`, `XDR_CLIENT_ID`, `XDR_CLIENT_SECRET` under **Vault with exactly
 these names**. They are intentionally absent from the launch form (the UI would
@@ -125,6 +133,7 @@ custom/                    # COPY'd into flowsint_enrichers/custom/ inside the i
 ├── cve/                   # Cve type class (code-defined entity type) + cve_to_devices
 ├── device/                # inverse enrichers: device_to_users, device_to_cve
 ├── ip/to_devices.py       # ip_to_devices (DeviceNetworkEvents contacts)
+├── ip/to_geo.py           # ip_to_geo (CloudAppEvents geo/ISP back-fill)
 ├── patches/               # import-time monkeypatches of upstream behavior (see module docstrings)
 └── username/to_devices.py
 tests/                     # pytest; conftest puts the repo root on flowsint_enrichers.__path__

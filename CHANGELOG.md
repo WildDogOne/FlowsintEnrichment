@@ -175,8 +175,25 @@ Added (query template live-probed against the tenant before shipping):
   numeric order.
 - 122 tests total (18 new for `ip_to_devices`).
 
+Added (query template live-probed against the tenant before shipping):
+
+- **`ip_to_geo`** enricher (backlog name `ip_to_geo_internal`) — pure
+  back-fill on `Ip` nodes from `CloudAppEvents` (our own M365 telemetry):
+  `country`/`city`/`isp` are upstream model fields, no new nodes or edges,
+  no third-party geo → settles the geo/OPSEC decision. Evidence-gated
+  stamping: a field is written only when telemetry shows exactly ONE
+  distinct value (a country mix = roaming, reported in the graph message
+  instead of flattened) and only if the node's field is still empty (user
+  data wins); FAILED/zero-hit never stamp, zero-hit says "not seen in M365
+  telemetry", not a global negative. Tenant schema gotcha probed: the
+  client-IP column is `IPAddress` — there is NO `ClientIP` column.
+- 139 tests total (17 new for `ip_to_geo`; incl. review-sweep fixes:
+  error path keeps the throttle (failed queries still consume hunting
+  quota), and the graph message now distinguishes telemetry-confirms /
+  telemetry-contradicts (node values kept, said out loud) / traffic-without-
+  geo-columns instead of blanket "telemetry confirms it").
+
 ## Planned
 
-- `ip_to_geo_internal` (geo/ISP stamp on `Ip` nodes via `CloudAppEvents`)
 - `username_to_processes` (via `DeviceProcessEvents`)
 - `filehash_to_xdr_hits` (via `DeviceFileEvents`)
