@@ -28,10 +28,72 @@ from typing import Optional, Self
 
 from pydantic import Field, model_validator
 
+from flowsint_core.core.graph.types import GraphNode, NodeMetadata
 from flowsint_types.flowsint_base import FlowsintType
 from flowsint_types.registry import flowsint_type
 
 CVE_ID_PATTERN = re.compile(r"^CVE-\d{4}-\d{4,7}$")
+
+# Graph color coding by Defender TVM severity (UI reads the nodeColor node
+# property). Critical uses the same red the old CVE custom type had.
+SEVERITY_COLORS = {
+    "critical": "#b02525",
+    "high": "#e8590c",
+    "medium": "#e6a700",
+    "low": "#2f9e44",
+    "informational": "#868e96",
+}
+
+
+def severity_to_color(severity: Optional[str]) -> Optional[str]:
+    return SEVERITY_COLORS.get(str(severity or "").strip().lower())
+
+
+def _existing_node_color(graph_service, node_label: str) -> Optional[str]:
+    """nodeColor currently stored on this CVE node in the sketch (the plain
+    create path writes nodeColor=null, so re-MERGEd nodes would otherwise
+    lose their color). Read failure degrades to None, never to a failed scan."""
+    try:
+        graph = graph_service.get_sketch_graph()
+    except Exception:
+        return None
+    for node in getattr(graph, "nodes", None) or []:
+        if (
+            str(getattr(node, "nodeType", "") or "").lower() == "cve"
+            and str(getattr(node, "nodeLabel", "") or "") == node_label
+        ):
+            return getattr(node, "nodeColor", None) or None
+    return None
+
+
+def create_cve_node(graph_service, cve: "Cve") -> None:
+    """MERGE a CVE node, color-coded by its rolled-up severity.
+
+    Enricher.create_node (create_node_from_flowsint_type) hardcodes
+    nodeColor=None and the repository's `SET n += props` would therefore
+    erase an existing color — so the color rides on a GraphNode wrapper
+    passed to GraphService.create_node (nodeColor is a top-level flattened
+    property, read back on deserialization). Without a known severity the
+    node's current color is preserved as-is; only a node with no color
+    anywhere takes the plain path.
+    """
+    color = severity_to_color(cve.severity)
+    if color is None:
+        color = _existing_node_color(graph_service, cve.nodeLabel or cve.cve_id)
+    if color is None:
+        graph_service.create_node_from_flowsint_type(cve)
+        return
+    graph_service.create_node(
+        GraphNode(
+            id="",
+            nodeLabel=cve.nodeLabel or cve.cve_id,
+            nodeType="cve",
+            nodeColor=color,
+            nodeShape="circle",
+            nodeMetadata=NodeMetadata(),
+            nodeProperties=cve,
+        )
+    )
 
 
 @flowsint_type

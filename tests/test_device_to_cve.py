@@ -1,0 +1,376 @@
+from unittest.mock import MagicMock
+
+import pytest
+
+from flowsint_enrichers import ENRICHER_REGISTRY
+from flowsint_enrichers.custom.cve.cve_type import Cve, SEVERITY_COLORS
+from flowsint_enrichers.custom.device.to_cve import DeviceToCveEnricher
+from flowsint_enrichers.custom.xdr.client import XdrError
+from flowsint_types.device import Device
+
+SAMPLE_ROWS = [
+    {
+        "CveId": "CVE-2021-34527",
+        "sev": ["Critical"],
+        "products": ["Microsoft Exchange Server"],
+        "versions": ["2013"],
+        "kb_ids": [],
+        "cvss": 10.0,
+        "exploit": True,
+        "platform": "Windows10",
+        "osv": "10.0.19041.1288",
+    },
+    {
+        "CveId": "CVE-2026-142748",
+        "sev": ["High", "Medium"],
+        "products": [".net_framework"],
+        "versions": ["6.2.0.0"],
+        "kb_ids": ["5137285", "5137288"],
+        "cvss": 9.8,
+        "exploit": False,
+        "platform": "Windows10",
+        "osv": "10.0.19045.6456",
+    },
+]
+
+
+class FakeClient:
+    """Stands in for MsXdrClient; records queries, replays canned rows."""
+
+    def __init__(self, rows=None, error=None):
+        self.rows = rows if rows is not None else SAMPLE_ROWS
+        self.error = error
+        self.queries = []
+        self.constructions = 0
+        self.creds = None
+
+    def __call__(self, tenant_id, client_id, client_secret):
+        self.constructions += 1
+        self.creds = (tenant_id, client_id, client_secret)
+        return self
+
+    def hunting_query(self, query):
+        self.queries.append(query)
+        if self.error:
+            raise self.error
+        return self.rows
+
+
+class FakeVault:
+    """Production resolves the XDR creds by key NAME from the user's vault —
+    they are not launch-form params."""
+
+    def get_secret(self, key):
+        return {
+            "XDR_TENANT_ID": "tenant",
+            "XDR_CLIENT_ID": "client",
+            "XDR_CLIENT_SECRET": "secret",
+        }.get(key)
+
+
+def make_enricher(graph=None, **params):
+    return DeviceToCveEnricher(
+        sketch_id="test-sketch",
+        scan_id="test-scan",
+        vault=FakeVault(),
+        params=params,
+        graph_service=graph or MagicMock(),
+    )
+
+
+def make_device(device_id="pc01.corp.example"):
+    return Device(device_id=device_id)
+
+
+# ---------------------------------------------------------------------------
+# Registry + metadata
+# ---------------------------------------------------------------------------
+def test_enricher_is_registered():
+    enricher = ENRICHER_REGISTRY.get_enricher("device_to_cve", "s", "s")
+    assert enricher.name() == "device_to_cve"
+
+
+def test_metadata():
+    assert DeviceToCveEnricher.category() == "Device"
+    assert DeviceToCveEnricher.key() == "device_id"
+    assert DeviceToCveEnricher.input_schema()["type"] == "Device"
+    assert DeviceToCveEnricher.output_schema()["type"] == "Cve"
+    # both inverse enrichers show up on `device` nodes
+    names = [e["name"] for e in ENRICHER_REGISTRY.list_by_input_type("device")]
+    assert {"device_to_cve", "device_to_users"} <= set(names)
+
+
+def test_params_schema_has_no_vault_fields():
+    schema = DeviceToCveEnricher.get_params_schema()
+    assert {p["name"] for p in schema} == {"max_cves", "min_severity"}
+    assert all(p["type"] != "vaultSecret" for p in schema)
+
+
+# ---------------------------------------------------------------------------
+# Query building (all assertions mirror what the live probe verified)
+# ---------------------------------------------------------------------------
+def test_query_shape_matches_live_probe():
+    query = DeviceToCveEnricher._build_query("PC01.Corp.Example", top=5, severity_filter="")
+    # lowercase target + tolower comparison (graph nodes store lowercase FQDNs)
+    assert 'let target = "pc01.corp.example";' in query
+    assert "tolower(DeviceName) == target" in query
+    assert 'startswith strcat(target, ".")' in query
+    # state table — TimeGenerated does not exist (referencing it 400s)
+    assert "TimeGenerated" not in query
+    # KB join must be leftouter (inner join drops CVEs missing from the KB)
+    assert "join kind=leftouter" in query
+    # aggregated PER CVE in the inverse direction (forward aggregates per device)
+    assert "by CveId" in query
+    # live-verified: multi-column `sort by` is accepted; highest CVSS survives
+    # the take cap
+    assert "| sort by cvss desc, CveId asc" in query
+    assert "| take 5" in query
+    # Graph hunting endpoint rejects word-form operators and bare `sort`
+    assert " eq " not in query
+    assert "| sort cvss" not in query
+
+
+def test_severity_filter_variants():
+    from flowsint_enrichers.custom.device.to_cve import SEVERITY_FILTERS
+
+    query = DeviceToCveEnricher._build_query(
+        "pc01", 5, SEVERITY_FILTERS["high_plus"]
+    )
+    assert '| where VulnerabilitySeverityLevel in ("High", "Critical")' in query
+    query = DeviceToCveEnricher._build_query("pc01", 5, SEVERITY_FILTERS["critical"])
+    assert '| where VulnerabilitySeverityLevel == "Critical"' in query
+
+
+@pytest.mark.asyncio
+async def test_unknown_severity_selection_degrades_to_no_filter(monkeypatch):
+    """Unknown select value must degrade to the unfiltered query, not a
+    broken one (mapping happens in scan(), not in _build_query)."""
+    fake = FakeClient()
+    monkeypatch.setattr("flowsint_enrichers.custom.device.to_cve.MsXdrClient", fake)
+    await make_enricher(min_severity="bogus").execute([make_device()])
+    assert "VulnerabilitySeverityLevel in" not in fake.queries[0]
+
+
+def test_kb_miss_does_not_null_forward_stamped_metadata():
+    """A row whose leftouter KB join missed must not write explicit Nones —
+    the serializer writes every SET field, which would clear KB metadata a
+    prior cve_to_devices run stamped on the same CVE node."""
+    row = {
+        "CveId": "CVE-2021-34527",
+        "sev": [],
+        "products": [],
+        "versions": [],
+        "kb_ids": [],
+        "cvss": None,
+        "exploit": None,
+        "platform": None,
+        "osv": None,
+    }
+    cve = DeviceToCveEnricher._to_cve(row)
+    assert cve is not None
+    unset = {"severity", "cvss_score", "exploit_available", "xdr_affected_products",
+             "xdr_affected_versions", "xdr_kb_ids"}
+    assert not (cve.model_fields_set & unset)  # absent from SET, existing props survive
+
+
+def test_query_escapes_injected_quotes():
+    query = DeviceToCveEnricher._build_query('pc01"; | drop', top=5, severity_filter="")
+    assert '\\"' in query
+    assert query.count('let target = "') == 1
+
+
+# ---------------------------------------------------------------------------
+# scan() behavior
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_scan_resolves_creds_from_vault_only(monkeypatch):
+    fake = FakeClient()
+    monkeypatch.setattr("flowsint_enrichers.custom.device.to_cve.MsXdrClient", fake)
+    enricher = make_enricher()
+    results = await enricher.execute([make_device("PC01.Corp.Example")])
+
+    assert fake.constructions == 1
+    assert fake.creds == ("tenant", "client", "secret")
+    assert len(results) == 2
+    assert all(isinstance(c, Cve) for c in results)
+    assert 'let target = "pc01.corp.example";' in fake.queries[0]
+
+
+@pytest.mark.asyncio
+async def test_missing_vault_keys_fail_without_http(monkeypatch):
+    fake = FakeClient()
+    monkeypatch.setattr("flowsint_enrichers.custom.device.to_cve.MsXdrClient", fake)
+    graph = MagicMock()
+
+    class BrokenVault:
+        def get_secret(self, key):
+            raise ValueError("MASTER_VAULT_KEY_V1 is not set")
+
+    enricher = DeviceToCveEnricher(
+        sketch_id="test-sketch",
+        scan_id="test-scan",
+        vault=BrokenVault(),
+        params={},
+        graph_service=graph,
+    )
+    results = await enricher.execute([make_device()])
+
+    assert results == []
+    assert fake.constructions == 0
+    logged = [c.args[0] for c in graph.log_graph_message.call_args_list]
+    assert any("Missing vault key(s): XDR_TENANT_ID, XDR_CLIENT_ID, XDR_CLIENT_SECRET" in m for m in logged)
+
+
+@pytest.mark.asyncio
+async def test_query_failure_distinct_from_zero_hits(monkeypatch):
+    fake = FakeClient(error=XdrError("boom"))
+    monkeypatch.setattr("flowsint_enrichers.custom.device.to_cve.MsXdrClient", fake)
+    enricher = make_enricher()
+    enricher._vulns = {}
+    await enricher.scan([make_device()])
+    assert enricher._vulns["pc01.corp.example"] is None
+
+    fake_ok = FakeClient(rows=[])
+    monkeypatch.setattr("flowsint_enrichers.custom.device.to_cve.MsXdrClient", fake_ok)
+    enricher2 = make_enricher()
+    enricher2._vulns = {}
+    await enricher2.scan([make_device()])
+    assert enricher2._vulns["pc01.corp.example"] == []
+
+
+@pytest.mark.asyncio
+async def test_min_severity_param_reaches_query(monkeypatch):
+    fake = FakeClient()
+    monkeypatch.setattr("flowsint_enrichers.custom.device.to_cve.MsXdrClient", fake)
+    enricher = make_enricher(min_severity="high_plus")
+    await enricher.execute([make_device()])
+    assert '| where VulnerabilitySeverityLevel in ("High", "Critical")' in fake.queries[0]
+
+
+# ---------------------------------------------------------------------------
+# postprocess(): nodes, edges, metadata stamping, failure semantics
+# ---------------------------------------------------------------------------
+def _postprocess_with(rows, device=None):
+    graph = MagicMock()
+    enricher = make_enricher(graph=graph)
+    device = device or make_device()
+    enricher._vulns = {device.device_id: rows}
+    enricher.postprocess([], [device])
+    return graph, device
+
+
+def created_models(graph):
+    """FlowsintType models behind every create_node call — colored CVE nodes
+    go through GraphService.create_node(GraphNode), everything else through
+    create_node_from_flowsint_type."""
+    models = [
+        c.kwargs.get("node_obj") or c.args[0]
+        for c in graph.create_node_from_flowsint_type.call_args_list
+    ]
+    models += [c.args[0].nodeProperties for c in graph.create_node.call_args_list]
+    return models
+
+
+def test_postprocess_creates_nodes_and_affects_edges():
+    graph, device = _postprocess_with(SAMPLE_ROWS)
+
+    created = created_models(graph)
+    cves = [n for n in created if isinstance(n, Cve)]
+    devices = [n for n in created if isinstance(n, Device)]
+    assert len(cves) == 2
+    assert len(devices) == 1
+
+    # edge direction identical to cve_to_devices: Cve -> Device
+    edges = [
+        (c.kwargs["from_obj"], c.kwargs["to_obj"], c.kwargs["rel_label"])
+        for c in graph.create_relationship.call_args_list
+    ]
+    assert len(edges) == 2
+    assert all(isinstance(src, Cve) for src, _, _ in edges)
+    assert all(dst is device for _, dst, _ in edges)
+    assert all(label == "AFFECTS" for _, _, label in edges)
+
+
+def test_postprocess_stamps_kb_metadata_on_cve_nodes():
+    graph, _ = _postprocess_with(SAMPLE_ROWS)
+    created = created_models(graph)
+    proxylogion = next(n for n in created if isinstance(n, Cve) and n.cve_id == "CVE-2021-34527")
+    assert proxylogion.severity == "Critical"
+    assert proxylogion.cvss_score == "10.0"
+    assert proxylogion.exploit_available is True
+    assert proxylogion.source == "Defender XDR"
+
+    second = next(n for n in created if isinstance(n, Cve) and n.cve_id == "CVE-2026-142748")
+    assert second.severity == "High"  # rolled up over the row's severities
+    assert second.xdr_kb_ids == "5137285, 5137288"
+
+
+def test_postprocess_backfills_os_on_device_node():
+    graph, _ = _postprocess_with(SAMPLE_ROWS)
+    created = created_models(graph)
+    device_node = next(n for n in created if isinstance(n, Device))
+    assert device_node.os == "Windows10"
+    assert device_node.os_version == "10.0.19041.1288"
+    assert device_node.source == "Defender XDR"
+
+
+def test_postprocess_keeps_existing_device_os_on_backfill():
+    graph, _ = _postprocess_with(SAMPLE_ROWS, device=Device(
+        device_id="pc01.corp.example", os="Windows11", os_version="10.0.26100.1"
+    ))
+    created = created_models(graph)
+    device_node = next(n for n in created if isinstance(n, Device))
+    assert device_node.os == "Windows11"  # existing evidence wins
+    assert device_node.os_version == "10.0.26100.1"
+
+
+def test_postprocess_colors_cve_nodes_by_severity():
+    """UI export caps at N nodes — color coding makes the critical ones
+    (first in the CVSS-desc query order) visible at a glance."""
+    graph, _ = _postprocess_with(SAMPLE_ROWS)
+    colored = {
+        c.args[0].nodeLabel: c.args[0].nodeColor
+        for c in graph.create_node.call_args_list
+    }
+    assert colored == {
+        "CVE-2021-34527": SEVERITY_COLORS["critical"],
+        "CVE-2026-142748": SEVERITY_COLORS["high"],
+    }
+    assert all(c.args[0].nodeType == "cve" for c in graph.create_node.call_args_list)
+
+
+def test_postprocess_distinguishes_failure_from_zero_hits():
+    graph, _ = _postprocess_with(None)
+    logged = [c.args[0] for c in graph.log_graph_message.call_args_list]
+    assert any("FAILED" in m and "pc01.corp.example" in m for m in logged)
+
+    graph2, _ = _postprocess_with([])
+    logged2 = [c.args[0] for c in graph2.log_graph_message.call_args_list]
+    assert any("No CVE findings" in m and "pc01.corp.example" in m for m in logged2)
+
+    # FAILED / zero-hit scans must NOT stamp source/os on the user's device
+    # node and must not create CVE nodes.
+    for g in (graph, graph2):
+        created = [
+            c.kwargs["node_obj"]
+            for c in g.create_node_from_flowsint_type.call_args_list
+        ]
+        assert all(isinstance(n, Device) for n in created)
+        assert all(n.source is None for n in created)
+        assert g.create_node.call_args_list == []  # no colored CVE nodes
+
+
+def test_to_cve_skips_rows_without_id():
+    assert DeviceToCveEnricher._to_cve({"CveId": ""}) is None
+    assert DeviceToCveEnricher._to_cve({}) is None
+
+
+def test_preprocess_accepts_launch_path_raw_dicts():
+    """The launch route serializes nodes to plain dicts (model_dump)."""
+    enricher = make_enricher()
+    cleaned = enricher.preprocess(
+        [{"device_id": "pc01.corp.example", "custom_user_field": "x"}]
+    )
+    assert len(cleaned) == 1
+    assert cleaned[0].device_id == "pc01.corp.example"
+    assert cleaned[0].custom_user_field == "x"

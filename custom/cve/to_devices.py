@@ -8,7 +8,7 @@ CVSS score and exploit availability without a second round-trip.
 
 Adds one `Device` node per affected device plus a `CVE -[AFFECTS]-> Device`
 edge, and writes the KB metadata (severity/CVSS/exploit) back onto the CVE
-node itself.
+node itself, color-coding it by severity (Critical red … Low green).
 
 Caveats baked into the query, all verified live against the tenant schema:
 - DeviceTvmSoftwareVulnerabilities is a STATE table — it has no
@@ -36,7 +36,7 @@ from flowsint_core.core.logger import Logger
 from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_types.device import Device
 
-from ..cve.cve_type import Cve
+from ..cve.cve_type import Cve, create_cve_node
 from ..xdr.client import MsXdrClient, XdrError, kql_str
 from ..xdr.params import xdr_params
 from ..xdr.vault import (
@@ -201,7 +201,8 @@ class CveToDevicesEnricher(Enricher):
             # evidence — a FAILED or zero-hit scan must not rewrite the
             # user's node as sourced from Defender XDR.
             cve_node = self._with_kb_meta(cve, meta) if rows else cve
-            self.create_node(cve_node)
+            # Color-coded by severity (nodeColor) — see create_cve_node.
+            create_cve_node(self.graph_service, cve_node)
 
             if rows is None:
                 self.log_graph_message(

@@ -69,6 +69,46 @@ match a published DB custom type):
 - 62 tests total (pyyaml added to dev-setup deps — import-time requirement
   of `flowsint_core.core.services`).
 
+Added (inverse directions, live-probed against the tenant before shipping):
+
+- **`device_to_users`** — inverse of `username_to_devices`: one aggregated
+  `DeviceLogonEvents` query per device (summarize by AccountName, top N) →
+  `Username` nodes + the SAME `Username -[LOGGED_ON_TO]-> Device` edge
+  direction, so both directions converge on one graph shape. Reuses existing
+  Username nodes by bare-name matching (`user@corp.example` absorbs XDR
+  AccountName `user` — nodeLabel is the MERGE key), merges case variants,
+  short-hostname fallback (`srv01` → `srv01.corp.example`). Params mirror the
+  forward enricher (`days`, `max_users`, `logon_types`).
+- **`device_to_cve`** — inverse of `cve_to_devices`: one aggregated TVM query
+  per device, summarize per CveId + leftouter KB join, `sort by cvss desc`
+  so the `take` cap keeps the most dangerous findings. Produces the same
+  `CVE -[AFFECTS]-> Device` edges, stamps KB metadata on the CVE nodes and
+  back-fills `os`/`os_version` on the device node (evidence-gated like the
+  forward enricher). Params: `max_cves`, `min_severity` select.
+- **CVE node color coding** (both CVE enrichers): CVE nodes are MERGED with a
+  severity-based `nodeColor` — Critical `#b02525` (the old CVE custom type's
+  red), High orange, Medium amber, Low green, Informational grey. The
+  upstream `create_node_from_flowsint_type` hardcodes `nodeColor=None`, so
+  colored writes go through `GraphService.create_node(GraphNode)`
+  (`nodeColor` is a top-level flattened node property, `SET n += props`).
+  A re-MERGE without severity in the current run preserves the node's
+  existing color (read back from the sketch graph) instead of letting the
+  plain path's `nodeColor=null` erase it.
+  Together with the CVSS-desc ordering this puts the most critical CVEs
+  first and visually on top — relevant because UI exports are capped.
+- Review-sweep fixes: `username_to_devices.required_params()` → False (all
+  params have defaults; the True was a leftover from before the vault keys
+  left the launch form); `device_to_cve._to_cve` omits absent KB columns
+  instead of writing explicit nulls (would have cleared metadata a prior
+  `cve_to_devices` run stamped on the same CVE node); `_merge_accounts`
+  timestamp merge guarded against empty stamps; conftest now mocks the
+  Logger for the new modules (keeps the real Postgres batch worker out of
+  tests).
+- Live probes confirmed: multi-column `sort by` accepted, short-hostname
+  `startswith strcat(target, ".")` fallback matches, severity filter variant,
+  negative controls (word-form `eq`, bare `sort`) 400 as expected.
+- 104 tests total (42 new across the two inverse enrichers + color coding).
+
 Fixed after the first live test on the deployment (flowsint 1.2.14):
 
 - **Hunting endpoint was wrong** — `/v1.0/security/hunting/query` does not exist

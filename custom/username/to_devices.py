@@ -91,7 +91,9 @@ class UsernameToDevicesEnricher(Enricher):
 
     @classmethod
     def required_params(cls) -> bool:
-        return True
+        # All launch-form params have defaults; vault keys resolve by name and
+        # are not form params (see custom/xdr/params.py).
+        return False
 
     @classmethod
     def name(cls) -> str:

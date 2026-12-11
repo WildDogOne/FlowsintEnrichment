@@ -1,9 +1,15 @@
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
 from flowsint_enrichers import ENRICHER_REGISTRY
-from flowsint_enrichers.custom.cve.cve_type import Cve
+from flowsint_enrichers.custom.cve.cve_type import (
+    Cve,
+    SEVERITY_COLORS,
+    create_cve_node,
+    severity_to_color,
+)
 from flowsint_enrichers.custom.cve.to_devices import CveToDevicesEnricher
 from flowsint_enrichers.custom.xdr.client import XdrError
 from flowsint_types.device import Device
@@ -277,11 +283,22 @@ def _postprocess_with(rows):
     return graph
 
 
+def created_models(graph):
+    """FlowsintType models behind every create_node call — colored CVE nodes
+    go through GraphService.create_node(GraphNode), everything else through
+    create_node_from_flowsint_type."""
+    models = [
+        c.kwargs.get("node_obj") or c.args[0]
+        for c in graph.create_node_from_flowsint_type.call_args_list
+    ]
+    models += [c.args[0].nodeProperties for c in graph.create_node.call_args_list]
+    return models
+
+
 def test_postprocess_creates_nodes_and_affects_edges():
     graph = _postprocess_with(SAMPLE_ROWS)
 
-    # enricher_base calls these with keyword arguments.
-    created = [c.kwargs["node_obj"] for c in graph.create_node_from_flowsint_type.call_args_list]
+    created = created_models(graph)
     cve_nodes = [n for n in created if isinstance(n, Cve)]
     devices = [n for n in created if isinstance(n, Device)]
     assert len(cve_nodes) == 1
@@ -301,7 +318,7 @@ def test_postprocess_creates_nodes_and_affects_edges():
 
 def test_postprocess_stamps_kb_metadata_on_cve_node():
     graph = _postprocess_with(SAMPLE_ROWS)
-    created = [c.kwargs["node_obj"] for c in graph.create_node_from_flowsint_type.call_args_list]
+    created = created_models(graph)
     cve_node = next(n for n in created if isinstance(n, Cve))
     assert cve_node.severity == "Critical"  # rolled up over devices
     assert cve_node.cvss_score == "9.8"
@@ -331,8 +348,63 @@ def test_postprocess_distinguishes_failure_from_zero_hits():
 
     # FAILED / zero-hit scans must NOT stamp source="Defender XDR" on the
     # user's CVE node — there is no XDR evidence to attribute.
-    created = [c.kwargs["node_obj"] for c in graph.create_node_from_flowsint_type.call_args_list]
+    created = created_models(graph)
     assert all(n.source is None for n in created if isinstance(n, Cve))
+    # no severity -> no color claim, no GraphNode path taken
+    assert graph.create_node.call_args_list == []
+
+
+# ---------------------------------------------------------------------------
+# Severity color coding (nodeColor — UI renders CVE nodes in the node's color)
+# ---------------------------------------------------------------------------
+def test_severity_color_mapping():
+    assert severity_to_color("Critical") == SEVERITY_COLORS["critical"]
+    assert severity_to_color("low") == SEVERITY_COLORS["low"]
+    assert severity_to_color("Informational") == SEVERITY_COLORS["informational"]
+    assert severity_to_color(None) is None
+    assert severity_to_color("bogus") is None
+
+
+def test_postprocess_colors_cve_node_by_severity():
+    graph = _postprocess_with(SAMPLE_ROWS)  # rolled-up severity: Critical
+    (graph_node,) = [c.args[0] for c in graph.create_node.call_args_list]
+    assert graph_node.nodeType == "cve"
+    assert graph_node.nodeLabel == "CVE-2021-34527"
+    assert graph_node.nodeColor == SEVERITY_COLORS["critical"]
+    assert isinstance(graph_node.nodeProperties, Cve)
+
+
+def test_create_cve_node_plain_path_without_severity():
+    graph = MagicMock()
+    graph.get_sketch_graph.return_value = SimpleNamespace(nodes=[])
+    create_cve_node(graph, Cve(cve_id="CVE-2021-34527"))
+    assert graph.create_node.call_args_list == []
+    assert len(graph.create_node_from_flowsint_type.call_args_list) == 1
+
+
+def test_create_cve_node_preserves_existing_color_without_severity():
+    """The plain path writes nodeColor=null (SET n += props) — a re-MERGE of
+    a colored node with no severity in this run must keep the color."""
+    graph = MagicMock()
+    graph.get_sketch_graph.return_value = SimpleNamespace(
+        nodes=[
+            SimpleNamespace(
+                nodeType="cve", nodeLabel="CVE-2021-34527", nodeColor="#b02525"
+            )
+        ]
+    )
+    create_cve_node(graph, Cve(cve_id="CVE-2021-34527"))
+    (graph_node,) = [c.args[0] for c in graph.create_node.call_args_list]
+    assert graph_node.nodeColor == "#b02525"
+    assert graph.create_node_from_flowsint_type.call_args_list == []
+
+
+def test_create_cve_node_color_read_failure_degrades_to_plain_path():
+    graph = MagicMock()
+    graph.get_sketch_graph.side_effect = RuntimeError("neo4j hiccup")
+    create_cve_node(graph, Cve(cve_id="CVE-2021-34527"))
+    assert graph.create_node.call_args_list == []
+    assert len(graph.create_node_from_flowsint_type.call_args_list) == 1
 
 
 def test_kb_meta_empty_when_no_rows():

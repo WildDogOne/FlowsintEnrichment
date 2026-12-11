@@ -10,7 +10,7 @@ network.
 
 ```bash
 make dev-setup   # venv + upstream 1.2.14 packages editable (cloned to .upstream/)
-make test        # 52 tests, client + graph service mocked
+make test        # 104 tests, client + graph service mocked
 ```
 
 ## Enrichers
@@ -19,6 +19,8 @@ make test        # 52 tests, client + graph service mocked
 |---|---|---|
 | `username_to_devices` | `Username` → `Device` + `LOGGED_ON_TO` | one aggregated `DeviceLogonEvents` hunting query per username (never raw rows) |
 | `cve_to_devices` | `CVE` → `Device` + `AFFECTS` | one aggregated `DeviceTvmSoftwareVulnerabilities` query per CVE + leftouter join to the TVM KB (CVSS, exploit availability) |
+| `device_to_users` | `Device` → `Username` + `LOGGED_ON_TO` | inverse of `username_to_devices`: same table/query shape, aggregated per account |
+| `device_to_cve` | `Device` → `CVE` + `AFFECTS` | inverse of `cve_to_devices`: same tables/join, aggregated per CVE, highest CVSS first |
 
 **`username_to_devices` params:** `days` (default 30, hard-capped at Defender's
 30-day retention), `max_devices` (200, keeps chatty service accounts out of the
@@ -63,6 +65,34 @@ published **DB** custom type, so:
   (`Phone.detect` matches `CVE-…` first), so the picker entry is the
   creation path.
 
+**Inverse enrichers** (`device_to_users`, `device_to_cve`) start from a `Device`
+node and produce the same graph shape as their forward counterparts — identical
+edge direction (`Username -[LOGGED_ON_TO]-> Device`, `CVE -[AFFECTS]-> Device`),
+so both directions converge on one node/edge set instead of parallel graphs.
+
+**`device_to_users` params:** `days` (30, Defender retention cap), `max_users`
+(200, top by logon count), `logon_types` (same options as the forward enricher).
+Existing Username nodes are **reused, not duplicated**: discovered accounts are
+matched against the sketch's Username nodes by bare lowercase name, so a node
+labeled `user@corp.example` absorbs XDR AccountName `user` (nodeLabel is the
+MERGE key). Case variants of one account are merged into a single node.
+
+**`device_to_cve` params:** `max_cves` (200 — a typical endpoint carries
+hundreds of open CVEs; the query sorts by CVSS desc so the cap keeps the most
+dangerous), `min_severity` (all / medium+ / high+ / critical). CVE ids come
+back canonical uppercase from the TVM data and merge with what `cve_to_devices`
+wrote; KB metadata (severity/CVSS/exploit) is stamped on the CVE nodes and
+`os`/`os_version` are back-filled on the device node — only when the query
+returned evidence.
+
+Both CVE enrichers **color-code CVE nodes by severity** (`nodeColor`: Critical
+red `#b02525`, High orange, Medium amber, Low green, Informational grey) —
+combined with the CVSS-desc query order, capped exports and dense graphs
+surface the critical findings first.
+
+Both match the device by lowercase FQDN **plus a short-hostname fallback**
+(`srv01` also matches `srv01.corp.example` in XDR).
+
 **Vault keys** (per Flowsint user — whoever starts the scan): create
 `XDR_TENANT_ID`, `XDR_CLIENT_ID`, `XDR_CLIENT_SECRET` under **Vault with exactly
 these names**. They are intentionally absent from the launch form (the UI would
@@ -83,6 +113,7 @@ team first.
 custom/                    # COPY'd into flowsint_enrichers/custom/ inside the image
 ├── xdr/                   # MsXdrClient (token + hunting query) + vault key convention + shared cred resolver
 ├── cve/                   # Cve type class (code-defined entity type) + cve_to_devices
+├── device/                # inverse enrichers: device_to_users, device_to_cve
 ├── patches/               # import-time monkeypatches of upstream behavior (see module docstrings)
 └── username/to_devices.py
 tests/                     # pytest; conftest puts the repo root on flowsint_enrichers.__path__
