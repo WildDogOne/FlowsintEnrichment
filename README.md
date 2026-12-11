@@ -10,7 +10,7 @@ network.
 
 ```bash
 make dev-setup   # venv + upstream 1.2.14 packages editable (cloned to .upstream/)
-make test        # 104 tests, client + graph service mocked
+make test        # 122 tests, client + graph service mocked
 ```
 
 ## Enrichers
@@ -21,6 +21,7 @@ make test        # 104 tests, client + graph service mocked
 | `cve_to_devices` | `CVE` → `Device` + `AFFECTS` | one aggregated `DeviceTvmSoftwareVulnerabilities` query per CVE + leftouter join to the TVM KB (CVSS, exploit availability) |
 | `device_to_users` | `Device` → `Username` + `LOGGED_ON_TO` | inverse of `username_to_devices`: same table/query shape, aggregated per account |
 | `device_to_cve` | `Device` → `CVE` + `AFFECTS` | inverse of `cve_to_devices`: same tables/join, aggregated per CVE, highest CVSS first |
+| `ip_to_devices` | `Ip` → `Device` + `CONTACTED` | one aggregated `DeviceNetworkEvents` hunting query per IP — which internal devices actually talked to it (beacons out AND connection attempts in) |
 
 **`username_to_devices` params:** `days` (default 30, hard-capped at Defender's
 30-day retention), `max_devices` (200, keeps chatty service accounts out of the
@@ -93,6 +94,15 @@ surface the critical findings first.
 Both match the device by lowercase FQDN **plus a short-hostname fallback**
 (`srv01` also matches `srv01.corp.example` in XDR).
 
+**`ip_to_devices` params:** `days` (30, Defender retention cap), `max_devices`
+(200, top by contact count). `RemoteIP == <ip>` covers both directions an
+endpoint sees — outbound connections/beacons to the IP and inbound attempts
+from it — so one query answers "who actually talked to this IOC". Device
+nodes carry the evidence (`xdr_contact_count`, `xdr_remote_ports`,
+`xdr_protocols`, `xdr_initiating_accounts`); the IP node itself is only
+re-MERGEd, never stamped (geo is not evidence from this table). Zero hits are
+reported as a **validated negative** over the window, not silence.
+
 **Vault keys** (per Flowsint user — whoever starts the scan): create
 `XDR_TENANT_ID`, `XDR_CLIENT_ID`, `XDR_CLIENT_SECRET` under **Vault with exactly
 these names**. They are intentionally absent from the launch form (the UI would
@@ -114,6 +124,7 @@ custom/                    # COPY'd into flowsint_enrichers/custom/ inside the i
 ├── xdr/                   # MsXdrClient (token + hunting query) + vault key convention + shared cred resolver
 ├── cve/                   # Cve type class (code-defined entity type) + cve_to_devices
 ├── device/                # inverse enrichers: device_to_users, device_to_cve
+├── ip/to_devices.py       # ip_to_devices (DeviceNetworkEvents contacts)
 ├── patches/               # import-time monkeypatches of upstream behavior (see module docstrings)
 └── username/to_devices.py
 tests/                     # pytest; conftest puts the repo root on flowsint_enrichers.__path__

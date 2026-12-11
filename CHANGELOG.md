@@ -147,7 +147,36 @@ Fixed during pre-release review against upstream v1.2.14:
   most once; raw-string KQL template (the backslash escape collapsed and would
   have broken query parsing).
 
+Added (query template live-probed against the tenant before shipping):
+
+- **`ip_to_devices`** enricher (backlog name `ip_to_xdr_contacts`) — one
+  aggregated `DeviceNetworkEvents` query per IP: `RemoteIP == target` covers
+  both directions an endpoint sees (device → IOC beacons AND IOC → device
+  connection attempts), summarize per DeviceName with contact count,
+  first/last seen, `make_set` of remote ports, protocols and — instead of a
+  direction column, which **this tenant's schema does not have** (referencing
+  `Direction`/`NetworkDirection` 400s the query) — the initiating process
+  account. Output: `Device` nodes (evidence as extra props:
+  `xdr_contact_count`/`xdr_remote_ports`/`xdr_protocols`/
+  `xdr_initiating_accounts`) + `Device -[CONTACTED]-> Ip` edges (device is
+  the actor, per our edge vocabulary). The Ip node is re-MERGEd untouched —
+  this table carries no geo evidence. Params: `days` (30 cap), `max_devices`
+  (200). Zero hits = validated negative over the window, reported as such.
+  Live probe: exact template 200 with expected field types (incl. IPv6
+  literal comparison), negative control (word-form `eq`) 400.
+- Review-sweep fixes folded in: query targets are **canonicalized via
+  `ipaddress`** (the `Ip` validator preserves textual IPv6 forms like
+  `2001:0DB8::1`; KQL `==` on the string column is case-sensitive and the
+  tenant stores lowercase canonical IPs — an un-canonicalized target would
+  match nothing and be misreported as a validated negative); `_to_device`
+  omits absent fields instead of passing explicit `None`s (the serializer
+  SETs every set field — would have nulled `first_seen`/`last_seen` that
+  `username_to_devices` stamps on the same Device node); ports rendered in
+  numeric order.
+- 122 tests total (18 new for `ip_to_devices`).
+
 ## Planned
 
+- `ip_to_geo_internal` (geo/ISP stamp on `Ip` nodes via `CloudAppEvents`)
 - `username_to_processes` (via `DeviceProcessEvents`)
-- `ip_to_xdr_contacts` (via `DeviceNetworkEvents` per IOC-IP)
+- `filehash_to_xdr_hits` (via `DeviceFileEvents`)
