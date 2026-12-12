@@ -227,3 +227,6 @@ __marimo__/
 
 # local agent directives (contain deployment/ops instructions, not repo content)
 AGENTS.md
+
+# local agent config (machine-specific, references env vars)
+opencode.json
