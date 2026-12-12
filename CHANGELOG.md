@@ -271,8 +271,55 @@ Added (both query templates live-probed against the tenant before shipping):
   existing-values-win job); input dedup by username value; throttle only
   between an account's two queries).
 
+Added (`*_to_xdr_case` family, alerts_v2 endpoint live-probed before shipping):
+
+- **`ip_to_xdr_case`, `file_to_xdr_case`, `domain_to_xdr_case`,
+  `website_to_xdr_case`, `username_to_xdr_case`** — one shared base
+  (`custom/xdr/case_base.py`): ONE `alerts_v2` window per scan (not per
+  node), then per-type evidence matchers in Python. Edges:
+  `<IoC> -[DETECTED_IN]-> Alert -[PART_OF_CASE]-> Case`. Matchers mirror
+  the repo's proven rules: files hash-first (SHA256>SHA1>MD5, filename
+  fallback only when the node is hashless), domains exact-or-subdomain
+  (lookalike suffixes rejected), IPs canonicalized via `ipaddress`,
+  accounts exact-or-bare with a >=3-char bare guard (`it`, `a` must be
+  given qualified), URLs normalized (scheme-sensitive on purpose — the
+  host question is the domain enricher's job). Evidence kinds matched:
+  ipEvidence, analyzedMessageEvidence (senderIp/urls/sender domains),
+  deviceEvidence (lastExternalIpAddress/dnsDomain/loggedOnUsers),
+  fileEvidence + processEvidence (fileDetails/imageFile), urlEvidence,
+  userEvidence, mailboxEvidence, cloudLogonSessionEvidence.
+- **`alerts_window` on `MsXdrClient`** — live probes caught the endpoint's
+  traps: v1.0 filter property is `createdDateTime` (NOT `eventDateTime`,
+  beta schema → 400), `$select` incl. evidence 400s, and the big one:
+  **`@odata.nextLink` is never returned and results are silently
+  truncated** (a $top=500 request returned exactly 500 alerts, no link),
+  in createdDateTime ASCENDING order — a naive capped fetch would keep
+  only the OLDEST alerts of the window and claim false negatives. The
+  client pages via `$skip` with `$orderby=createdDateTime desc` (both
+  verified: disjoint slices, correct order), so a capped window always
+  holds the most recent alerts; saturated windows are flagged and never
+  reported as validated negatives.
+- **`Alert` and `Case` as code-defined entity types**
+  (`custom/xdr/case_types.py`) — same shadowing/picker playbook as
+  `Cve`/`Application`/`UserAgent`; Alert node labels are
+  `"title (alert_id)"` — Neo4j identity IS the nodeLabel and Defender
+  titles repeat heavily, so a title-only label would merge distinct
+  alerts and cross-link their incidents; Case nodes by incident id;
+  both severity color-coded reusing the CVE palette (Case rolls up the
+  highest severity of its matched alerts). Picker coverage tested
+  before AND after migration.
+- 222 tests total (32 new: family matchers, window-once-per-batch,
+  saturation/negative/FAILED/unmatchable-input message honesty, color
+  roll-up, client paging + exhausted signal; review-sweep fixes folded
+  in: Alert nodeLabel carries the alert id — Neo4j identity IS the
+  nodeLabel, and title-only labels would have merged same-title alerts
+  and cross-linked their incidents (false-positive generator);
+  `alerts_window` returns an explicit `exhausted` flag so an exactly-
+  full window is no longer misflagged as truncated; dead `_invalid`
+  branch replaced by a live unmatchable-input guard; RFC display-form
+  e-mails matched by the domain matcher).
+
 ## Planned
 
-- `ioc_to_xdr_case` (XDR alerts/incidents API — new endpoint, same auth)
 - inverse identity enrichers now unlocked by the code-defined types
   (`useragent_to_users`, `application_to_users`)

@@ -154,3 +154,118 @@ def test_transport_errors_are_wrapped_as_xdrerror(monkeypatch):
     monkeypatch.setattr("flowsint_enrichers.custom.xdr.client.requests.post", fake_post)
     with pytest.raises(XdrError, match="egress blocked"):
         make_client().hunting_query("q")
+
+
+# ---------------------------------------------------------------------------
+# alerts_window (alerts_v2 GET + OData) — live-verified: createdDateTime
+# filter, NO nextLink ever (silent truncation) -> $skip paging with
+# $orderby=createdDateTime desc so a capped window keeps the RECENT alerts.
+# ---------------------------------------------------------------------------
+def _fake_alerts_get(pages, seen):
+    """pages: list of response payloads, one per request."""
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        seen.setdefault("urls", []).append(url)
+        seen.setdefault("params", []).append(params)
+        page = pages[min(len(seen["urls"]) - 1, len(pages) - 1)]
+        return FakeResponse(payload=page)
+
+    return fake_get
+
+
+def fake_token_post(url, data=None, json=None, headers=None, timeout=None):
+    return FakeResponse(payload={"access_token": "tok", "expires_in": 3600})
+
+
+def _patch_token(monkeypatch):
+    monkeypatch.setattr(
+        "flowsint_enrichers.custom.xdr.client.requests.post", fake_token_post
+    )
+
+
+def test_alerts_window_pins_endpoint_and_odata_params(monkeypatch):
+    seen = {}
+    _patch_token(monkeypatch)
+    pages = [{"value": [{"id": "1"}]}]  # short page -> single request
+    monkeypatch.setattr(
+        "flowsint_enrichers.custom.xdr.client.requests.get", _fake_alerts_get(pages, seen)
+    )
+    monkeypatch.setattr("flowsint_enrichers.custom.xdr.client.time.sleep", lambda s: None)
+
+    alerts, exhausted = make_client().alerts_window("2026-11-12T00:00:00Z")
+    assert alerts == [{"id": "1"}]
+    assert exhausted is True  # short page -> range fully drained
+    assert seen["urls"][0] == "https://graph.microsoft.com/v1.0/security/alerts_v2"
+    params = seen["params"][0]
+    # createdDateTime, NOT eventDateTime (beta schema) — live-probed 400.
+    assert params["$filter"] == "createdDateTime ge 2026-11-12T00:00:00Z"
+    # newest-first is MANDATORY: default order is ascending and a capped
+    # window would otherwise keep only the oldest alerts (live-probed).
+    assert params["$orderby"] == "createdDateTime desc"
+    assert params["$skip"] == "0"
+    assert params["$top"] == "50"
+
+
+def test_alerts_window_pages_with_skip_until_short_page(monkeypatch):
+    seen = {}
+    _patch_token(monkeypatch)
+    full = {"value": [{"id": str(i)} for i in range(50)]}
+    pages = [full, full, {"value": [{"id": "short"}]}]
+    monkeypatch.setattr(
+        "flowsint_enrichers.custom.xdr.client.requests.get", _fake_alerts_get(pages, seen)
+    )
+    slept = []
+    monkeypatch.setattr(
+        "flowsint_enrichers.custom.xdr.client.time.sleep", slept.append
+    )
+
+    alerts, exhausted = make_client().alerts_window("2026-11-12T00:00:00Z", max_alerts=500)
+    assert len(alerts) == 101
+    assert exhausted is True
+    # NO @odata.nextLink exists on this endpoint — paging is $skip-based
+    assert [p["$skip"] for p in seen["params"]] == ["0", "50", "100"]
+    assert slept == [0.5, 0.5]  # polite gap between pages
+
+
+def test_alerts_window_stops_at_max_alerts(monkeypatch):
+    seen = {}
+    _patch_token(monkeypatch)
+    full = {"value": [{"id": str(i)} for i in range(50)]}
+    monkeypatch.setattr(
+        "flowsint_enrichers.custom.xdr.client.requests.get",
+        _fake_alerts_get([full], seen),
+    )
+    monkeypatch.setattr("flowsint_enrichers.custom.xdr.client.time.sleep", lambda s: None)
+
+    alerts, exhausted = make_client().alerts_window("2026-11-12T00:00:00Z", max_alerts=120)
+    assert len(alerts) == 120
+    assert exhausted is False  # cap hit mid-range -> truncated, no negatives allowed
+    assert len(seen["urls"]) == 3  # 50+50+50 fetched, truncated to the cap
+
+
+def test_alerts_window_retries_rate_limit_then_succeeds(monkeypatch):
+    attempts = {"n": 0}
+    _patch_token(monkeypatch)
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return FakeResponse(status_code=429, headers={"Retry-After": "0"}, text="slow")
+        return FakeResponse(payload={"value": [{"id": "1"}]})
+
+    monkeypatch.setattr("flowsint_enrichers.custom.xdr.client.requests.get", fake_get)
+    monkeypatch.setattr("flowsint_enrichers.custom.xdr.client.time.sleep", lambda s: None)
+
+    assert make_client().alerts_window("2026-11-12T00:00:00Z")[0] == [{"id": "1"}]
+    assert attempts["n"] == 2
+
+
+def test_alerts_window_bad_request_raises_immediately(monkeypatch):
+    _patch_token(monkeypatch)
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        return FakeResponse(status_code=400, payload={"error": {"code": "BadRequest"}})
+
+    monkeypatch.setattr("flowsint_enrichers.custom.xdr.client.requests.get", fake_get)
+    with pytest.raises(XdrError, match="HTTP 400"):
+        make_client().alerts_window("2026-11-12T00:00:00Z")

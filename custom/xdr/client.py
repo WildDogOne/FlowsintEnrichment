@@ -17,6 +17,12 @@ import requests
 TOKEN_URL = "https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"
 TOKEN_SCOPE = "https://graph.microsoft.com/.default"
 HUNTING_URL = "https://graph.microsoft.com/v1.0/security/runHuntingQuery"
+# alerts_v2 (GET, OData) — verified live: filter property is createdDateTime
+# (NOT eventDateTime, which is the beta schema), $select of evidence is
+# rejected (fetch whole alerts), NO @odata.nextLink is ever returned and
+# results are silently truncated — page with $skip + $orderby desc instead.
+# App permission: SecurityAlert.Read.All (the XDR app registration has it).
+ALERTS_URL = "https://graph.microsoft.com/v1.0/security/alerts_v2"
 
 # MS allows up to 10 min query runtime; stay just below that.
 DEFAULT_TIMEOUT = 120
@@ -151,3 +157,93 @@ class MsXdrClient:
             )
 
         raise XdrError(f"Hunting query failed after {MAX_RETRIES} attempts. Last error: {last_error}")
+
+    def alerts_window(
+        self, since_iso: str, max_alerts: int = 500
+    ) -> "tuple[List[Dict[str, Any]], bool]":
+        """Page through alerts_v2 (GET + OData filter on createdDateTime).
+
+        Returns (alerts, exhausted): `exhausted` is True only when the
+        range was fully drained (short final page) — False means the
+        window was TRUNCATED at max_alerts and the caller must not claim
+        a validated negative. (The endpoint never signals this itself:
+        see docstring below.)
+
+        Live-verified against the tenant — these facts drive the design:
+        - the endpoint NEVER returned `@odata.nextLink` here and silently
+          truncated (a $top=500 request returned exactly 500 alerts and no
+          link), so paging must be `$skip`-based and truncation is real;
+        - default order is createdDateTime ASCENDING — without an explicit
+          `$orderby=createdDateTime desc` a capped fetch would return the
+          OLDEST alerts of the window and miss the recent ones;
+        - `$skip` and `$orderby` are honored (verified slices differ).
+
+        Newest-first paging means a saturated window always contains the
+        MOST RECENT max_alerts of the range (callers flag saturation).
+        Same token cache and 429/5xx/401 handling as hunting_query.
+        """
+        alerts: List[Dict[str, Any]] = []
+        page_size = min(50, max_alerts)
+        skip = 0
+        last_error = "no attempt made"
+        token_refreshed = False
+        while len(alerts) < max_alerts:
+            params = {
+                "$filter": f"createdDateTime ge {since_iso}",
+                "$orderby": "createdDateTime desc",
+                "$top": str(page_size),
+                "$skip": str(skip),
+            }
+            page: Optional[List[Dict[str, Any]]] = None
+            for attempt in range(MAX_RETRIES):
+                token = self.get_token()
+                try:
+                    response = requests.get(
+                        ALERTS_URL,
+                        headers={"Authorization": f"Bearer {token}"},
+                        params=params,
+                        timeout=self.timeout,
+                    )
+                except requests.RequestException as e:
+                    raise XdrError(f"Alerts request transport failure: {e}") from e
+
+                if response.status_code == 200:
+                    page = response.json().get("value", [])
+                    break
+
+                if response.status_code == 401:
+                    last_error = f"HTTP 401: {_error_body(response)}"
+                    if not token_refreshed:
+                        self._token = None
+                        token_refreshed = True
+                        continue
+                    raise XdrError(f"Alerts request rejected (HTTP 401): {last_error}")
+
+                if response.status_code == 429 or response.status_code >= 500:
+                    retry_after = response.headers.get("Retry-After")
+                    try:
+                        wait = float(retry_after) if retry_after else BACKOFF_BASE * (2**attempt)
+                    except ValueError:
+                        wait = BACKOFF_BASE * (2**attempt)
+                    time.sleep(min(wait, MAX_BACKOFF))
+                    last_error = f"HTTP {response.status_code}: {_error_body(response)}"
+                    continue
+
+                raise XdrError(
+                    f"Alerts request failed (HTTP {response.status_code}): {_error_body(response)}"
+                )
+            else:
+                raise XdrError(
+                    f"Alerts request failed after {MAX_RETRIES} attempts. Last error: {last_error}"
+                )
+
+            if page is None:  # for/else guarantees this cannot happen; belt for -O builds
+                raise XdrError("Alerts paging invariant violated (no page after 200-path)")
+            alerts.extend(page)
+            if len(page) < page_size:
+                return alerts[:max_alerts], True  # short page = range drained
+            skip += len(page)
+            if len(alerts) < max_alerts:
+                # Polite gap between OData pages (not the hunting budget).
+                time.sleep(0.5)
+        return alerts[:max_alerts], False  # cap reached, range may hold more

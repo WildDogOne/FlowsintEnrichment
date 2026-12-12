@@ -10,7 +10,7 @@ network.
 
 ```bash
 make dev-setup   # venv + upstream 1.2.14 packages editable (cloned to .upstream/)
-make test        # 190 tests, client + graph service mocked
+make test        # 222 tests, client + graph service mocked
 ```
 
 ## Enrichers
@@ -26,6 +26,7 @@ make test        # 190 tests, client + graph service mocked
 | `file_to_devices` | `File` → `Device` + `OBSERVED_ON` | one aggregated `DeviceFileEvents` query per file — matched by the best hash the node carries (SHA256 > SHA1 > MD5, case-insensitive), filename fallback only when hashless; missing hash fields back-filled on the File node |
 | `username_to_processes` | `Username` → `File` + `EXECUTED` | one aggregated `DeviceProcessEvents` query per account, grouped by lowercased process filename (no `Process` type upstream — processes are `File` nodes; exec evidence + devices ride on the node) |
 | `username_to_signins` | `Username` → `Ip`/`Application`/`UserAgent` + `ROAMED_FROM`/`SIGNED_IN_VIA`/`TRIED_LOGON`/`USES_UA` | two aggregated queries per account (`IdentityLogonEvents` by IP×app×success/fail + `CloudAppEvents` by User-Agent) — the Token-Replay graph in one click; enricher never writes `ATTACKED` (attribution is a human call) |
+| `*_to_xdr_case` (5: `ip_`, `file_`, `domain_`, `website_`, `username_`) | IoC → `Alert` + `Case`, edges `<IoC> -[DETECTED_IN]-> Alert -[PART_OF_CASE]-> Case` | ONE `alerts_v2` window per scan (newest-first `$skip` paging), per-type evidence matchers in Python (hash-first for files, subdomain rule for domains, bare-name guard for accounts); Alert/Case nodes severity color-coded |
 
 **`username_to_devices` params:** `days` (default 30, hard-capped at Defender's
 30-day retention), `max_devices` (200, keeps chatty service accounts out of the
@@ -141,6 +142,23 @@ Being code-defined is what makes inverse enrichers (`useragent_to_users`)
 possible later. UA strings are node identity VERBATIM (trimmed, no case
 fold — case-normalizing would merge distinct clients).
 
+**`*_to_xdr_case` params** (all five): `days` (30, max 90), `max_alerts`
+(500, newest first). Not hunting — this family reads the Graph
+`security/alerts_v2` API. Live-probed quirk: the endpoint never returns
+`@odata.nextLink` and silently truncates, and its default order is
+createdDateTime ASCENDING — the client therefore pages via `$skip` with
+`$orderby=createdDateTime desc`, so a capped window always holds the most
+RECENT alerts; a saturated window is flagged and never reported as a
+validated negative. `Alert` and `Case` are **code-defined entity types**
+(`custom/xdr/case_types.py`) — same migration playbook as `cve`/
+`application`/`useragent`: if UI custom types with these names exist,
+archive their DB rows only AFTER the image with the code registration is
+live; the picker patch lists both once before AND after. Case nodes roll
+up the highest severity of their matched alerts (same color palette as
+the CVE coding). Alert node labels are `"title (alert_id)"` — Neo4j
+identity IS the nodeLabel and Defender titles repeat across a tenant, so
+the id must be part of the label or distinct alerts would merge.
+
 **Vault keys** (per Flowsint user — whoever starts the scan): create
 `XDR_TENANT_ID`, `XDR_CLIENT_ID`, `XDR_CLIENT_SECRET` under **Vault with exactly
 these names**. They are intentionally absent from the launch form (the UI would
@@ -148,10 +166,11 @@ render a vault picker per param and force a manual selection on every run);
 the enricher resolves them by name from the starting user's vault. A missing
 key fails the scan as FAILED before any HTTP call, never as "zero logons".
 Creds come from a dedicated app registration with the **Microsoft Graph
-application permission `ThreatHunting.Read.All`** (admin consent; the legacy
+application permissions `ThreatHunting.Read.All`** (admin consent; the legacy
 `AdvancedHunting.Read.All` belongs to the Defender API
-`api.security.microsoft.com`, not Graph) and a short-lived secret. If the
-Flowsint instance is not on corporate infrastructure, clear the
+`api.security.microsoft.com`, not Graph) **and `SecurityAlert.Read.All`**
+(the `*_to_xdr_case` family reads `security/alerts_v2`) and a short-lived
+secret. If the Flowsint instance is not on corporate infrastructure, clear the
 data-residency implications (tenant creds + login data) with your security
 team first.
 
@@ -159,16 +178,21 @@ team first.
 
 ```
 custom/                    # COPY'd into flowsint_enrichers/custom/ inside the image
-├── xdr/                   # MsXdrClient (token + hunting query) + vault key convention + shared cred resolver
+├── xdr/                   # MsXdrClient (token + hunting + alerts paging), vault convention,
+│                          # case_types.py (Alert/Case code-defined types), case_base.py (shared *_to_xdr_case base)
 ├── cve/                   # Cve type class (code-defined entity type) + cve_to_devices
 ├── device/                # inverse enrichers: device_to_users, device_to_cve
 ├── application/           # Application type class (code-defined, shadows old DB type)
 ├── useragent/             # UserAgent type class (code-defined, shadows old DB type)
+├── domain/to_xdr_case.py  # domain_to_xdr_case (alerts_v2 evidence matcher)
 ├── file/to_devices.py     # file_to_devices (DeviceFileEvents hash/name hits)
+├── file/to_xdr_case.py    # file_to_xdr_case (hash-first alert matcher)
 ├── ip/to_devices.py       # ip_to_devices (DeviceNetworkEvents contacts)
 ├── ip/to_geo.py           # ip_to_geo (CloudAppEvents geo/ISP back-fill)
+├── ip/to_xdr_case.py      # ip_to_xdr_case (alerts_v2 evidence matcher)
+├── website/to_xdr_case.py # website_to_xdr_case (URL alert matcher)
 ├── patches/               # import-time monkeypatches of upstream behavior (see module docstrings)
-└── username/              # username_to_devices, username_to_processes, username_to_signins
+└── username/              # username_to_devices, username_to_processes, username_to_signins, username_to_xdr_case
 tests/                     # pytest; conftest puts the repo root on flowsint_enrichers.__path__
 Dockerfile                 # FROM upstream:1.2.14 + COPY custom/  (editable install → no pip needed)
 ```

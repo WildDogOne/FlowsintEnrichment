@@ -26,12 +26,15 @@ from flowsint_core.core.services.type_registry_service import TypeRegistryServic
 from ..application.application_type import Application
 from ..cve.cve_type import Cve
 from ..useragent.useragent_type import UserAgent
+from ..xdr.case_types import Alert, Case
 
 # (model, label_key, icon) for each code-defined type to surface in the picker.
 CODE_DEFINED_TYPES = [
     (Cve, "cve_id", "bug"),
     (UserAgent, "user_agent", "globe"),
     (Application, "application", "box"),
+    (Alert, "alert_id", "siren"),
+    (Case, "incident_id", "folder"),
 ]
 
 

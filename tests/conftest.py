@@ -60,7 +60,7 @@ def mock_enricher_logger(monkeypatch):
     from flowsint_enrichers.custom.username import to_devices as username_to_devices
     from flowsint_enrichers.custom.username import to_processes as username_to_processes
     from flowsint_enrichers.custom.username import to_signins as username_to_signins
-    from flowsint_enrichers.custom.xdr import vault
+    from flowsint_enrichers.custom.xdr import case_base, vault
 
     for module in (
         username_to_devices,
@@ -72,6 +72,7 @@ def mock_enricher_logger(monkeypatch):
         ip_to_geo,
         device_to_users,
         device_to_cve,
+        case_base,
         vault,
         enricher_base,
     ):

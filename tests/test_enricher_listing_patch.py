@@ -146,7 +146,12 @@ def test_cve_listed_exactly_once_while_db_row_exists():
 
 @pytest.mark.parametrize(
     "type_name,label_key",
-    [("useragent", "user_agent"), ("application", "application")],
+    [
+        ("useragent", "user_agent"),
+        ("application", "application"),
+        ("alert", "alert_id"),
+        ("case", "incident_id"),
+    ],
 )
 def test_code_defined_identity_types_listed_once_before_and_after_migration(
     type_name, label_key
