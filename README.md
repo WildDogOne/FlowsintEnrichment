@@ -10,7 +10,7 @@ network.
 
 ```bash
 make dev-setup   # venv + upstream 1.2.14 packages editable (cloned to .upstream/)
-make test        # 172 tests, client + graph service mocked
+make test        # 190 tests, client + graph service mocked
 ```
 
 ## Enrichers
@@ -25,6 +25,7 @@ make test        # 172 tests, client + graph service mocked
 | `ip_to_geo` | back-fills `country`/`city`/`isp` on the `Ip` node | one aggregated `CloudAppEvents` query per IP — geo/ISP from OUR OWN tenant's M365 telemetry, no third-party geo, no IOC exposure |
 | `file_to_devices` | `File` → `Device` + `OBSERVED_ON` | one aggregated `DeviceFileEvents` query per file — matched by the best hash the node carries (SHA256 > SHA1 > MD5, case-insensitive), filename fallback only when hashless; missing hash fields back-filled on the File node |
 | `username_to_processes` | `Username` → `File` + `EXECUTED` | one aggregated `DeviceProcessEvents` query per account, grouped by lowercased process filename (no `Process` type upstream — processes are `File` nodes; exec evidence + devices ride on the node) |
+| `username_to_signins` | `Username` → `Ip`/`Application`/`UserAgent` + `ROAMED_FROM`/`SIGNED_IN_VIA`/`TRIED_LOGON`/`USES_UA` | two aggregated queries per account (`IdentityLogonEvents` by IP×app×success/fail + `CloudAppEvents` by User-Agent) — the Token-Replay graph in one click; enricher never writes `ATTACKED` (attribution is a human call) |
 
 **`username_to_devices` params:** `days` (default 30, hard-capped at Defender's
 30-day retention), `max_devices` (200, keeps chatty service accounts out of the
@@ -129,6 +130,17 @@ CVE ids: process File nodes are MERGEd on **lowercase** filenames — a
 hand-typed `Notepad.exe` node will not merge with the enriched `notepad.exe`,
 keep process nodes lowercase.
 
+**`username_to_signins` params:** `days` (30, Defender retention cap),
+`max_signin_rows` (100 (IP, app, success/fail) groups per account),
+`max_user_agents` (50 distinct UAs). `Application` and `UserAgent` are
+**code-defined entity types** (`custom/application/`, `custom/useragent/`)
+shadowing the old UI custom types `Application`/`UserAgent` — same migration
+playbook as `cve`: deploy the image with the code registration **before**
+archiving the two DB rows; the picker patch lists them once before AND after.
+Being code-defined is what makes inverse enrichers (`useragent_to_users`)
+possible later. UA strings are node identity VERBATIM (trimmed, no case
+fold — case-normalizing would merge distinct clients).
+
 **Vault keys** (per Flowsint user — whoever starts the scan): create
 `XDR_TENANT_ID`, `XDR_CLIENT_ID`, `XDR_CLIENT_SECRET` under **Vault with exactly
 these names**. They are intentionally absent from the launch form (the UI would
@@ -150,11 +162,13 @@ custom/                    # COPY'd into flowsint_enrichers/custom/ inside the i
 ├── xdr/                   # MsXdrClient (token + hunting query) + vault key convention + shared cred resolver
 ├── cve/                   # Cve type class (code-defined entity type) + cve_to_devices
 ├── device/                # inverse enrichers: device_to_users, device_to_cve
+├── application/           # Application type class (code-defined, shadows old DB type)
+├── useragent/             # UserAgent type class (code-defined, shadows old DB type)
 ├── file/to_devices.py     # file_to_devices (DeviceFileEvents hash/name hits)
 ├── ip/to_devices.py       # ip_to_devices (DeviceNetworkEvents contacts)
 ├── ip/to_geo.py           # ip_to_geo (CloudAppEvents geo/ISP back-fill)
 ├── patches/               # import-time monkeypatches of upstream behavior (see module docstrings)
-└── username/              # username_to_devices, username_to_processes
+└── username/              # username_to_devices, username_to_processes, username_to_signins
 tests/                     # pytest; conftest puts the repo root on flowsint_enrichers.__path__
 Dockerfile                 # FROM upstream:1.2.14 + COPY custom/  (editable install → no pip needed)
 ```

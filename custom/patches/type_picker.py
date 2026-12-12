@@ -23,10 +23,16 @@ from uuid import uuid4
 
 from flowsint_core.core.services.type_registry_service import TypeRegistryService
 
+from ..application.application_type import Application
 from ..cve.cve_type import Cve
+from ..useragent.useragent_type import UserAgent
 
 # (model, label_key, icon) for each code-defined type to surface in the picker.
-CODE_DEFINED_TYPES = [(Cve, "cve_id", "bug")]
+CODE_DEFINED_TYPES = [
+    (Cve, "cve_id", "bug"),
+    (UserAgent, "user_agent", "globe"),
+    (Application, "application", "box"),
+]
 
 
 def _apply_type_picker_patch() -> None:

@@ -241,8 +241,38 @@ Added (query template live-probed against the tenant before shipping):
   `xdr_exec_folders`; unextractable usernames get their own message, not a
   misleading "query FAILED").
 
+Added (both query templates live-probed against the tenant before shipping):
+
+- **`username_to_signins`** enricher — the Token-Replay graph in one click.
+  Two aggregated queries per account (throttled): `IdentityLogonEvents`
+  grouped by (IPAddress, Application, failed-flag from
+  `isnotempty(FailureReason)` — this schema has NO `ResultType`/`UserAgent`
+  columns) and `CloudAppEvents` grouped by User-Agent (accounts via
+  `AccountId` — no AccountName there; bare input matches `user@domain` via
+  `startswith strcat(target, "@")`, never `user2@`). Identity-wave edges:
+  `ROAMED_FROM` → Ip (neutral — the enricher never writes `ATTACKED`,
+  attribution is a human call), `SIGNED_IN_VIA`/`TRIED_LOGON` → Application,
+  `USES_UA` → UserAgent. Empty IPAddress rows skipped (no bogus nodes).
+  Params: `days`, `max_signin_rows` (100), `max_user_agents` (50).
+- **`Application` and `UserAgent` as code-defined entity types**
+  (`custom/application/`, `custom/useragent/`) — same playbook as `Cve`:
+  shadow the UI custom types `Application` (4cb42009) / `UserAgent`
+  (c698b20b) for type resolution; **rollout order: deploy the image with
+  the code registration BEFORE archiving the two DB rows**; the picker
+  patch lists both once before AND after the migration (duplicate guard).
+  Code-defined is what unlocks inverse enrichers later (`useragent_to_users`
+  — accounts sharing a User-Agent). UA strings are node identity VERBATIM
+  apart from trim (no case fold — would merge distinct clients).
+- 190 tests total (18 new for `username_to_signins` + the two types, incl.
+  picker before/after-migration coverage for `useragent`/`application`;
+  review-sweep fixes folded in: guarded `Ip()` — a junk telemetry IPAddress
+  would otherwise raise inside scan() and silently empty the WHOLE batch;
+  `isp` no longer written by this enricher at all (geo is ip_to_geo's
+  existing-values-win job); input dedup by username value; throttle only
+  between an account's two queries).
+
 ## Planned
 
-- `username_to_signins` (via `IdentityLogonEvents` — needs a type decision
-  for Application/UserAgent, or simplify to Ip + note)
 - `ioc_to_xdr_case` (XDR alerts/incidents API — new endpoint, same auth)
+- inverse identity enrichers now unlocked by the code-defined types
+  (`useragent_to_users`, `application_to_users`)

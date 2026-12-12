@@ -5,6 +5,8 @@ enrichers on nodes of published custom types (upstream 1.2.14 hides them).
 from unittest.mock import MagicMock
 from uuid import uuid4
 
+import pytest
+
 from flowsint_core.core.services.enricher_service import EnricherService
 from flowsint_enrichers import ENRICHER_REGISTRY
 from flowsint_enrichers.custom.patches import enricher_listing  # applies the patch
@@ -140,6 +142,34 @@ def test_cve_listed_exactly_once_while_db_row_exists():
     service = make_type_service(db_custom_cve_row=fake_db_cve_row())
     entries = cve_entries(service.get_types_list(uuid4()))
     assert len(entries) == 1
+
+
+@pytest.mark.parametrize(
+    "type_name,label_key",
+    [("useragent", "user_agent"), ("application", "application")],
+)
+def test_code_defined_identity_types_listed_once_before_and_after_migration(
+    type_name, label_key
+):
+    """Same picker protection as cve, for the UserAgent/Application DB-row
+    migration: exactly one entry with the DB row present (duplicate guard)
+    and exactly one after it is archived."""
+    def entries_of(types_list):
+        return [
+            child
+            for category in types_list
+            for child in category.get("children") or []
+            if str(child.get("key", "")).lower() == type_name
+        ]
+
+    after = entries_of(make_type_service(db_custom_cve_row=None).get_types_list(uuid4()))
+    assert len(after) == 1
+    assert after[0]["label_key"] == label_key
+
+    db_row = fake_db_cve_row()
+    db_row.name = type_name
+    during = entries_of(make_type_service(db_custom_cve_row=db_row).get_types_list(uuid4()))
+    assert len(during) == 1
 
 
 def test_builtin_types_unaffected_by_picker_patch():
