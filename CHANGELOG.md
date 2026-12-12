@@ -217,6 +217,32 @@ Added (query templates live-probed against the tenant before shipping):
   dedup by filename (primary == nodeLabel: same-name File nodes are one
   graph node, the second copy must not overwrite the first's rows/mode)).
 
+Added (query template live-probed against the tenant before shipping):
+
+- **`username_to_processes`** enricher — one aggregated `DeviceProcessEvents`
+  query per account (same bare-name/DOMAIN\\user matching as
+  `username_to_devices`), grouped by `extend fname = tolower(FileName)`
+  (computed `by` needs the extend; empty FileName filtered). No `Process`
+  type upstream → processes are `File` nodes + `Username -[EXECUTED]-> File`
+  edges; exec count/devices/accounts ride as evidence props (no Device
+  fan-out — it drowns the graph). Hash back-fill ambiguity-gated via
+  `make_set(SHA…, 2)` (same name, different versions is normal on a fleet —
+  probe confirmed the multi-hash case occurs in real data). Tenant schema
+  probed: executing account is `AccountName` (NOT
+  `InitiatingProcessAccountName` — that's the parent's); exact template 200
+  with real rows, `eq` control 400.
+- 172 tests total (12 new for `username_to_processes`; incl. review-sweep
+  fixes: lowercase File-node identity documented (CVE trap again — hand-typed
+  `Notepad.exe` won't merge with enriched `notepad.exe`); `xdr_exec_accounts`
+  renamed `xdr_account_variants` (it lists variants of the QUERIED account,
+  not every account that ran the file — shared File nodes are last-writer-
+  wins per scan); device evidence says "25+" when the make_set cap
+  saturates; `File.path` only for a single folder, folder list rides as
+  `xdr_exec_folders`; unextractable usernames get their own message, not a
+  misleading "query FAILED").
+
 ## Planned
 
-- `username_to_processes` (via `DeviceProcessEvents`)
+- `username_to_signins` (via `IdentityLogonEvents` — needs a type decision
+  for Application/UserAgent, or simplify to Ip + note)
+- `ioc_to_xdr_case` (XDR alerts/incidents API — new endpoint, same auth)

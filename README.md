@@ -10,7 +10,7 @@ network.
 
 ```bash
 make dev-setup   # venv + upstream 1.2.14 packages editable (cloned to .upstream/)
-make test        # 160 tests, client + graph service mocked
+make test        # 172 tests, client + graph service mocked
 ```
 
 ## Enrichers
@@ -24,6 +24,7 @@ make test        # 160 tests, client + graph service mocked
 | `ip_to_devices` | `Ip` → `Device` + `CONTACTED` | one aggregated `DeviceNetworkEvents` hunting query per IP — which internal devices actually talked to it (beacons out AND connection attempts in) |
 | `ip_to_geo` | back-fills `country`/`city`/`isp` on the `Ip` node | one aggregated `CloudAppEvents` query per IP — geo/ISP from OUR OWN tenant's M365 telemetry, no third-party geo, no IOC exposure |
 | `file_to_devices` | `File` → `Device` + `OBSERVED_ON` | one aggregated `DeviceFileEvents` query per file — matched by the best hash the node carries (SHA256 > SHA1 > MD5, case-insensitive), filename fallback only when hashless; missing hash fields back-filled on the File node |
+| `username_to_processes` | `Username` → `File` + `EXECUTED` | one aggregated `DeviceProcessEvents` query per account, grouped by lowercased process filename (no `Process` type upstream — processes are `File` nodes; exec evidence + devices ride on the node) |
 
 **`username_to_devices` params:** `days` (default 30, hard-capped at Defender's
 30-day retention), `max_devices` (200, keeps chatty service accounts out of the
@@ -118,6 +119,16 @@ message states the match mode (`sha256 hash` / `filename`), so a filename-mode
 result is never mistaken for a hash-exact hit. Zero hits = validated negative
 (the StyleSmuggler "0 hits, window X" case).
 
+**`username_to_processes` params:** `days` (30, Defender retention cap),
+`max_files` (100 distinct process filenames per account, top by exec count —
+service accounts touch hundreds of binaries). Hash back-fill on the File node
+is ambiguity-gated (`make_set(…, 2)`: same name, different versions → stamp
+nothing). Devices are evidence (`xdr_exec_devices`), not extra nodes — the
+full Username→File→Device fan-out drowns the graph. Same identity trap as the
+CVE ids: process File nodes are MERGEd on **lowercase** filenames — a
+hand-typed `Notepad.exe` node will not merge with the enriched `notepad.exe`,
+keep process nodes lowercase.
+
 **Vault keys** (per Flowsint user — whoever starts the scan): create
 `XDR_TENANT_ID`, `XDR_CLIENT_ID`, `XDR_CLIENT_SECRET` under **Vault with exactly
 these names**. They are intentionally absent from the launch form (the UI would
@@ -143,7 +154,7 @@ custom/                    # COPY'd into flowsint_enrichers/custom/ inside the i
 ├── ip/to_devices.py       # ip_to_devices (DeviceNetworkEvents contacts)
 ├── ip/to_geo.py           # ip_to_geo (CloudAppEvents geo/ISP back-fill)
 ├── patches/               # import-time monkeypatches of upstream behavior (see module docstrings)
-└── username/to_devices.py
+└── username/              # username_to_devices, username_to_processes
 tests/                     # pytest; conftest puts the repo root on flowsint_enrichers.__path__
 Dockerfile                 # FROM upstream:1.2.14 + COPY custom/  (editable install → no pip needed)
 ```
