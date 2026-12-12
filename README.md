@@ -10,7 +10,7 @@ network.
 
 ```bash
 make dev-setup   # venv + upstream 1.2.14 packages editable (cloned to .upstream/)
-make test        # 139 tests, client + graph service mocked
+make test        # 160 tests, client + graph service mocked
 ```
 
 ## Enrichers
@@ -23,6 +23,7 @@ make test        # 139 tests, client + graph service mocked
 | `device_to_cve` | `Device` → `CVE` + `AFFECTS` | inverse of `cve_to_devices`: same tables/join, aggregated per CVE, highest CVSS first |
 | `ip_to_devices` | `Ip` → `Device` + `CONTACTED` | one aggregated `DeviceNetworkEvents` hunting query per IP — which internal devices actually talked to it (beacons out AND connection attempts in) |
 | `ip_to_geo` | back-fills `country`/`city`/`isp` on the `Ip` node | one aggregated `CloudAppEvents` query per IP — geo/ISP from OUR OWN tenant's M365 telemetry, no third-party geo, no IOC exposure |
+| `file_to_devices` | `File` → `Device` + `OBSERVED_ON` | one aggregated `DeviceFileEvents` query per file — matched by the best hash the node carries (SHA256 > SHA1 > MD5, case-insensitive), filename fallback only when hashless; missing hash fields back-filled on the File node |
 
 **`username_to_devices` params:** `days` (default 30, hard-capped at Defender's
 30-day retention), `max_devices` (200, keeps chatty service accounts out of the
@@ -111,6 +112,12 @@ only when the telemetry shows EXACTLY ONE distinct value (a country mix is
 only if the node's field is still empty (user data always wins). Zero hits
 says "not seen in M365 telemetry" — explicitly not a global negative.
 
+**`file_to_devices` params:** `days` (30, Defender retention cap), `max_devices`
+(200, top by hit count — caps common filenames in fallback mode). Every graph
+message states the match mode (`sha256 hash` / `filename`), so a filename-mode
+result is never mistaken for a hash-exact hit. Zero hits = validated negative
+(the StyleSmuggler "0 hits, window X" case).
+
 **Vault keys** (per Flowsint user — whoever starts the scan): create
 `XDR_TENANT_ID`, `XDR_CLIENT_ID`, `XDR_CLIENT_SECRET` under **Vault with exactly
 these names**. They are intentionally absent from the launch form (the UI would
@@ -132,6 +139,7 @@ custom/                    # COPY'd into flowsint_enrichers/custom/ inside the i
 ├── xdr/                   # MsXdrClient (token + hunting query) + vault key convention + shared cred resolver
 ├── cve/                   # Cve type class (code-defined entity type) + cve_to_devices
 ├── device/                # inverse enrichers: device_to_users, device_to_cve
+├── file/to_devices.py     # file_to_devices (DeviceFileEvents hash/name hits)
 ├── ip/to_devices.py       # ip_to_devices (DeviceNetworkEvents contacts)
 ├── ip/to_geo.py           # ip_to_geo (CloudAppEvents geo/ISP back-fill)
 ├── patches/               # import-time monkeypatches of upstream behavior (see module docstrings)

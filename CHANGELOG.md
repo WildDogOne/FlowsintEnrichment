@@ -193,7 +193,30 @@ Added (query template live-probed against the tenant before shipping):
   telemetry-contradicts (node values kept, said out loud) / traffic-without-
   geo-columns instead of blanket "telemetry confirms it").
 
+Added (query templates live-probed against the tenant before shipping):
+
+- **`file_to_devices`** enricher (backlog name `filehash_to_xdr_hits`) —
+  input `File` node, matched by the best hash it carries (SHA256 > SHA1 >
+  MD5) via `=~` (case-insensitive: users paste hashes in any casing),
+  filename fallback (`FileName =~`) only when the node has no hash — the
+  match mode is stated in every graph message so a name-mode hit is never
+  mistaken for a hash-exact one. One aggregated `DeviceFileEvents` query →
+  `Device` nodes (evidence props `xdr_file_hits`/`_names`/`_paths`/
+  `_actions`/`_accounts`) + `File -[OBSERVED_ON]-> Device` edges; the File
+  node's OTHER hash fields are back-filled from the matched rows when
+  unambiguous and missing (never overwritten). Zero hits = validated
+  negative. Probes: exact template 200 with an UPPERCASE hash literal
+  (proves `=~`), filename mode 200, `eq` control 400; hash columns are
+  `SHA256`/`SHA1`/`MD5`. A unit test caught the summarize aliases being
+  lowercase (`sha1`) while the columns are uppercase — mock tests earning
+  their keep.
+- 160 tests total (21 new for `file_to_devices`; incl. review-sweep fixes:
+  hash back-fill gated to **hash mode only** — in filename-fallback mode
+  `make_set(col, 1)` truncation can make a same-name-different-file hash
+  look unambiguous and would stamp the wrong hash on the node; input
+  dedup by filename (primary == nodeLabel: same-name File nodes are one
+  graph node, the second copy must not overwrite the first's rows/mode)).
+
 ## Planned
 
 - `username_to_processes` (via `DeviceProcessEvents`)
-- `filehash_to_xdr_hits` (via `DeviceFileEvents`)
