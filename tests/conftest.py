@@ -59,13 +59,16 @@ def mock_enricher_logger(monkeypatch):
     from flowsint_enrichers.custom.ip import to_geo as ip_to_geo
     from flowsint_enrichers.custom.username import to_devices as username_to_devices
     from flowsint_enrichers.custom.username import to_processes as username_to_processes
+    from flowsint_enrichers.custom.username import to_reset_evidence as username_to_reset_evidence
     from flowsint_enrichers.custom.username import to_signins as username_to_signins
+    from flowsint_enrichers.custom.entra import vault as entra_vault
     from flowsint_enrichers.custom.xdr import case_base, vault
 
     for module in (
         username_to_devices,
         username_to_processes,
         username_to_signins,
+        username_to_reset_evidence,
         cve_to_devices,
         file_to_devices,
         ip_to_devices,
@@ -74,6 +77,7 @@ def mock_enricher_logger(monkeypatch):
         device_to_cve,
         case_base,
         vault,
+        entra_vault,
         enricher_base,
     ):
         monkeypatch.setattr(module, "Logger", MagicMock())
