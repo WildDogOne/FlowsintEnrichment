@@ -116,6 +116,21 @@ class Alert(FlowsintType):
     last_update_date_time: Optional[str] = Field(
         None, description="Last alert update (UTC)", title="Last Update"
     )
+    description: Optional[str] = Field(
+        None,
+        description="Alert description from Defender (truncated to 500 chars)",
+        title="Description",
+    )
+    mitre_techniques: Optional[str] = Field(
+        None,
+        description="ATT&CK technique ids Defender mapped to this alert",
+        title="MITRE Techniques",
+    )
+    threat_family: Optional[str] = Field(
+        None,
+        description="Threat family name (e.g. a malware family), when Defender classified one",
+        title="Threat Family",
+    )
     source: Optional[str] = Field(None, description="Source of the alert data", title="Source")
 
     @model_validator(mode="after")

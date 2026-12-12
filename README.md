@@ -10,7 +10,7 @@ network.
 
 ```bash
 make dev-setup   # venv + upstream 1.2.14 packages editable (cloned to .upstream/)
-make test        # 225 tests, client + graph service mocked
+make test        # 226 tests, client + graph service mocked
 ```
 
 ## Enrichers
@@ -26,7 +26,7 @@ make test        # 225 tests, client + graph service mocked
 | `file_to_devices` | `File` → `Device` + `OBSERVED_ON` | one aggregated `DeviceFileEvents` query per file — matched by the best hash the node carries (SHA256 > SHA1 > MD5, case-insensitive), filename fallback only when hashless; missing hash fields back-filled on the File node |
 | `username_to_processes` | `Username` → `File` + `EXECUTED` | one aggregated `DeviceProcessEvents` query per account, grouped by lowercased process filename (no `Process` type upstream — processes are `File` nodes; exec evidence + devices ride on the node) |
 | `username_to_signins` | `Username` → `Ip`/`Application`/`UserAgent` + `ROAMED_FROM`/`SIGNED_IN_VIA`/`TRIED_LOGON`/`USES_UA` | two aggregated queries per account (`IdentityLogonEvents` by IP×app×success/fail + `CloudAppEvents` by User-Agent) — the Token-Replay graph in one click; enricher never writes `ATTACKED` (attribution is a human call) |
-| `*_to_xdr_case` (5: `ip_`, `file_`, `domain_`, `website_`, `username_`) | IoC → `Alert` + `Case`, edges `<IoC> -[DETECTED_IN]-> Alert -[PART_OF_CASE]-> Case` | ONE `alerts_v2` window per scan (newest-first `$skip` paging), per-type evidence matchers in Python (hash-first for files, subdomain rule for domains, bare-name guard for accounts); Alert/Case nodes severity color-coded |
+| `*_to_xdr_case` (5: `ip_`, `file_`, `domain_`, `website_`, `username_`) | IoC → `Alert` + `Case`, edges `<IoC> -[DETECTED_IN]-> Alert -[PART_OF_CASE]-> Case` | ONE `alerts_v2` window per scan (newest-first `$skip` paging), per-type evidence matchers in Python (hash-first for files, subdomain rule for domains, bare-name guard for accounts); Alert nodes carry title/severity/category/product/status/times + description (500-char cap) + MITRE techniques + threat family; Alert/Case nodes severity color-coded |
 
 **`username_to_devices` params:** `days` (default 30, hard-capped at Defender's
 30-day retention), `max_devices` (200, keeps chatty service accounts out of the
@@ -145,7 +145,10 @@ playbook as `cve`: deploy the image with the code registration **before**
 archiving the two DB rows; the picker patch lists them once before AND after.
 Being code-defined is what makes inverse enrichers (`useragent_to_users`)
 possible later. UA strings are node identity VERBATIM (trimmed, no case
-fold — case-normalizing would merge distinct clients).
+fold — case-normalizing would merge distinct clients). The nodes carry the
+roll-ups the queries already aggregate: logon counts + failure reasons +
+sign-in locations/ISPs on `Application`, event counts + countries + source
+IPs + ISPs on `UserAgent`.
 
 **`*_to_xdr_case` params** (all five): `days` (30, max 90), `max_alerts`
 (500, newest first). Not hunting — this family reads the Graph

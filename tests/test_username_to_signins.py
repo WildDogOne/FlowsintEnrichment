@@ -48,8 +48,10 @@ IDENTITY_ROWS = [
         "first_seen": "2026-12-02T02:00:00Z",
         "last_seen": "2026-12-02T02:01:00Z",
         "reasons": [],
-        "locations": [],
-        "isps": [],
+        # live-observed quirk: make_set over empty telemetry yields [''] —
+        # the mapper must filter empty members and OMIT the field entirely
+        "locations": [""],
+        "isps": [""],
     },
 ]
 
@@ -212,6 +214,10 @@ async def test_scan_returns_typed_mixed_objects(monkeypatch):
     apps = [r for r in results if isinstance(r, Application)]
     assert apps[0].xdr_logon_count == 42
     assert apps[1].xdr_failure_reasons == "ErrorPasswordWrong"
+    # fetched-but-previously-discarded columns now persist on the node
+    assert apps[0].xdr_signin_locations == "Switzerland"
+    assert apps[0].xdr_signin_isps == "Some ISP"
+    assert not (apps[1].model_fields_set & {"xdr_signin_locations", "xdr_signin_isps"})
     ips = [r for r in results if isinstance(r, Ip)]
     assert {i.address for i in ips} == {"203.0.113.7", "198.51.100.9"}  # no "" node
     # geo fields stay untouched — ip_to_geo owns them (existing-values-win)
@@ -219,6 +225,7 @@ async def test_scan_returns_typed_mixed_objects(monkeypatch):
     ua = [r for r in results if isinstance(r, UserAgent)][0]
     assert ua.xdr_ua_events == 300
     assert ua.xdr_ua_countries == "CH"
+    assert ua.xdr_ua_isps  # cloudapp isps persisted, not just printed
 
 
 @pytest.mark.asyncio

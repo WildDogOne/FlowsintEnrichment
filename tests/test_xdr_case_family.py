@@ -37,6 +37,11 @@ ALERTS = [
         "incidentId": "9001",
         "createdDateTime": "2026-12-01T10:00:00Z",
         "lastUpdateDateTime": "2026-12-01T10:05:00Z",
+        # live-probed payload fields (mitreTechniques: list of id strings,
+        # threatFamilyName: string or absent, description: plain text)
+        "description": "A process on this machine connected to a known C2 server.",
+        "mitreTechniques": ["T1071", "T1071.001"],
+        "threatFamilyName": "Cloxer",
         "evidence": [
             {
                 "@odata.type": "#microsoft.graph.security.ipEvidence",
@@ -180,6 +185,26 @@ def test_max_severity_rollup():
     assert max_severity(["low", "critical", "high"]) == "critical"
     assert max_severity(["low", "informational"]) == "low"
     assert max_severity([None, "", "weird"]) is None
+
+
+def test_to_alert_carries_description_mitre_and_threat_family():
+    """Live-probed payload fields ride onto the Alert node; empty mitre
+    lists and missing fields are OMITTED (serializer writes SET fields)."""
+    from flowsint_enrichers.custom.xdr.case_base import XdrCaseEnricherBase
+
+    alert = XdrCaseEnricherBase._to_alert(ALERTS[0])
+    assert alert.description.startswith("A process on this machine")
+    assert alert.mitre_techniques == "T1071, T1071.001"
+    assert alert.threat_family == "Cloxer"
+
+    bare = dict(ALERTS[1])  # no description/mitre/threatFamily keys at all
+    alert2 = XdrCaseEnricherBase._to_alert(bare)
+    assert not (alert2.model_fields_set & {"description", "mitre_techniques", "threat_family"})
+
+    long_desc = dict(ALERTS[1], description="x" * 900, mitreTechniques=["", None], threatFamilyName="")
+    alert3 = XdrCaseEnricherBase._to_alert(long_desc)
+    assert len(alert3.description) == 500 and alert3.description.endswith("…")
+    assert not (alert3.model_fields_set & {"mitre_techniques", "threat_family"})
 
 
 # ---------------------------------------------------------------------------

@@ -334,6 +334,24 @@ Changed (CVE node enrichment, TVM KB columns live-probed before shipping):
   written, so a KB gap in one direction never clobbers metadata the other
   direction stamped. 225 tests total (3 new).
 
+Changed (entity-property audit — every code-defined type checked against
+the data its enrichers already fetch, payload fields live-probed):
+
+- **Alert nodes now carry `description` (500-char cap), `mitre_techniques`
+  (ATT&CK ids Defender maps per alert — often empty, omitted then) and
+  `threat_family`** — all three already in the `alerts_v2` payload the
+  enricher fetches anyway, zero extra API calls. Live probe confirmed the
+  shapes (`mitreTechniques` = list of id strings, `threatFamilyName`
+  string-or-null, descriptions ≤500 chars observed).
+- **`username_to_signins` persists its fetched-but-discarded roll-ups**:
+  sign-in `locations`/`isps` on `Application` nodes, `isps` on `UserAgent`
+  nodes (previously only printed to the graph chat). Live probe: identity
+  rows can carry `['']` empties in these sets — filtered out; omitted
+  entirely when empty (never None-stamped).
+- `Cve` (extended in the previous entry), `Case` (alerts_v2 carries no
+  incident title — stays id-only until an incidents-API enricher) audited
+  and already complete. 226 tests total (1 new).
+
 ## Planned
 
 - inverse identity enrichers now unlocked by the code-defined types

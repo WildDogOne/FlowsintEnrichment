@@ -358,6 +358,13 @@ class UsernameToSigninsEnricher(Enricher):
         failed = [str(r) for r in (row.get("reasons") or []) if r]
         if failed:
             data["xdr_failure_reasons"] = ", ".join(failed)
+        # already in the query result — persist, don't just print to chat
+        locations = [str(l) for l in (row.get("locations") or []) if l]
+        if locations:
+            data["xdr_signin_locations"] = ", ".join(locations)
+        isps = [str(i) for i in (row.get("isps") or []) if i]
+        if isps:
+            data["xdr_signin_isps"] = ", ".join(isps)
         return Application(**data)
 
     @staticmethod
@@ -398,6 +405,10 @@ class UsernameToSigninsEnricher(Enricher):
         countries = sorted({str(c) for c in (row.get("countries") or []) if c})
         if countries:
             data["xdr_ua_countries"] = ", ".join(countries)
+        # already in the query result — persist, don't just print to chat
+        isps = [str(i) for i in (row.get("isps") or []) if i]
+        if isps:
+            data["xdr_ua_isps"] = ", ".join(isps)
         ips = [str(i) for i in (row.get("ips") or []) if i]
         if ips:
             data["xdr_ua_source_ips"] = ", ".join(ips)

@@ -393,10 +393,22 @@ class XdrCaseEnricherBase(Enricher):
             ("incidentId", "incident_id"),
             ("createdDateTime", "created_date_time"),
             ("lastUpdateDateTime", "last_update_date_time"),
+            ("threatFamilyName", "threat_family"),
         ):
             value = str(alert.get(column) or "").strip()
             if value:
                 data[field] = value
+        # Live-probed payload fields: description (plain text, observed
+        # <=500 chars — cap guards the graph UI), mitreTechniques (list of
+        # technique-id strings, often empty — omit when empty).
+        description = str(alert.get("description") or "").strip()
+        if description:
+            if len(description) > 500:
+                description = description[:499].rstrip() + "…"
+            data["description"] = description
+        techniques = [str(t).strip() for t in (alert.get("mitreTechniques") or []) if t and str(t).strip()]
+        if techniques:
+            data["mitre_techniques"] = ", ".join(techniques)
         try:
             return Alert(**data)
         except ValidationError:
