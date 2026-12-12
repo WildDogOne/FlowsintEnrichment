@@ -25,6 +25,10 @@ SAMPLE_ROWS = [
         "kb_ids": ["5041521"],
         "cvss": "9.8",
         "exploit": True,
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+        "epss": 0.93999,
+        "pub": "2021-08-11T00:00:00Z",
+        "vulndesc": "Summary: Microsoft Exchange Server remote code execution vulnerability. Failed to properly sanitize web request strings.",
     },
     {
         "DeviceName": "srv-backup01",
@@ -36,6 +40,10 @@ SAMPLE_ROWS = [
         "kb_ids": ["5040529"],
         "cvss": "9.8",
         "exploit": True,
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+        "epss": 0.93999,
+        "pub": "2021-08-11T00:00:00Z",
+        "vulndesc": "Summary: Microsoft Exchange Server remote code execution vulnerability. Failed to properly sanitize web request strings.",
     },
 ]
 
@@ -161,6 +169,11 @@ def test_query_shape_matches_live_probe():
     assert "join kind=leftouter" in query
     assert "by DeviceName, OSPlatform" in query
     assert "osv=any(OSVersion)" in query
+    # live-probed KB metadata columns ('desc' is reserved — alias is 'vulndesc')
+    assert "vulndesc=substring(VulnerabilityDescription, 0, 800)" in query
+    assert "vector=any(CvssVector)" in query
+    assert "epss=any(EpssScore)" in query
+    assert "pub=any(PublishedDate)" in query
     # bare `sort` is rejected by the Graph hunting parser ("Expected: by")
     assert "| sort by DeviceName asc" in query
     assert "| take 200" in query
@@ -324,6 +337,13 @@ def test_postprocess_stamps_kb_metadata_on_cve_node():
     assert cve_node.cvss_score == "9.8"
     assert cve_node.exploit_available is True
     assert cve_node.source == "Defender XDR"
+    # live-probed KB columns roll up too (first non-empty device row wins —
+    # they are identical per CVE)
+    assert cve_node.epss_score == "0.93999"
+    assert cve_node.cvss_vector.startswith("CVSS:3.1/")
+    assert cve_node.published_date == "2021-08-11T00:00:00Z"
+    assert cve_node.title == "Microsoft Exchange Server remote code execution vulnerability."
+    assert cve_node.description.startswith("Summary:")
 
 
 def test_postprocess_distinguishes_failure_from_zero_hits():
@@ -410,6 +430,14 @@ def test_create_cve_node_color_read_failure_degrades_to_plain_path():
 def test_kb_meta_empty_when_no_rows():
     assert CveToDevicesEnricher._roll_up_kb_meta(None) == {}
     assert CveToDevicesEnricher._roll_up_kb_meta([]) == {}
+
+
+def test_kb_meta_omits_absent_kb_columns():
+    """leftouter join miss (all KB columns None) — omit, never None-stamp."""
+    rows = [{"sev": ["Low"], "cvss": None, "exploit": None,
+             "vector": None, "epss": None, "pub": None, "vulndesc": None}]
+    meta = CveToDevicesEnricher._roll_up_kb_meta(rows)
+    assert not ({"title", "description", "epss_score", "cvss_vector", "published_date"} & meta.keys())
 
 
 def test_kb_meta_severity_rollup_picks_highest():

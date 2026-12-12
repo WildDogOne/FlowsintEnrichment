@@ -319,6 +319,21 @@ Added (`*_to_xdr_case` family, alerts_v2 endpoint live-probed before shipping):
   branch replaced by a live unmatchable-input guard; RFC display-form
   e-mails matched by the domain matcher).
 
+Changed (CVE node enrichment, TVM KB columns live-probed before shipping):
+
+- **CVE nodes now carry the full TVM KB metadata, not just CVSS/severity.**
+  New `Cve` type fields: `title` (KB has no title column — derived from the
+  first sentence of `VulnerabilityDescription`, `Summary:` prefix stripped,
+  capped at 140 chars), `description` (truncated to 800 chars in KQL via
+  `substring`), `epss_score` (EPSS exploit-prediction probability — a
+  different axis than CVSS: a 3.7 Low with high EPSS beats a 9.8 nobody
+  exploits), `cvss_vector`, `published_date`. Both `cve_to_devices` and
+  `device_to_cve` extend their existing leftouter KB join — no extra
+  round-trips. Live probe gotchas: `desc` is a reserved KQL word (alias must
+  be `vulndesc`); a missed KB join yields Nones that are OMITTED, never
+  written, so a KB gap in one direction never clobbers metadata the other
+  direction stamped. 225 tests total (3 new).
+
 ## Planned
 
 - inverse identity enrichers now unlocked by the code-defined types

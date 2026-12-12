@@ -32,7 +32,7 @@ from flowsint_core.core.logger import Logger
 from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_types.device import Device
 
-from ..cve.cve_type import Cve, create_cve_node
+from ..cve.cve_type import Cve, create_cve_node, title_from_description
 from ..cve.to_devices import SEVERITY_RANK
 from ..xdr.client import MsXdrClient, XdrError, kql_str
 from ..xdr.params import xdr_params
@@ -60,10 +60,10 @@ QUERY_TEMPLATE = r"""let target = {target};
 let hits = DeviceTvmSoftwareVulnerabilities
 | where tolower(DeviceName) == target or tolower(DeviceName) startswith strcat(target, ".")
 {severity_filter};
-let kb = DeviceTvmSoftwareVulnerabilitiesKB | project CveId, CvssScore, IsExploitAvailable;
+let kb = DeviceTvmSoftwareVulnerabilitiesKB | project CveId, CvssScore, IsExploitAvailable, CvssVector, EpssScore, PublishedDate, vulndesc=substring(VulnerabilityDescription, 0, 800);
 hits | join kind=leftouter (kb) on CveId
-| summarize sev=make_set(VulnerabilitySeverityLevel, 5), products=make_set(SoftwareName, 10), versions=make_set(SoftwareVersion, 10), kb_ids=make_set(RecommendedSecurityUpdateId, 10), cvss=any(CvssScore), exploit=any(IsExploitAvailable), platform=any(OSPlatform), osv=any(OSVersion) by CveId
-| project CveId, sev, products, versions, kb_ids, cvss, exploit, platform, osv
+| summarize sev=make_set(VulnerabilitySeverityLevel, 5), products=make_set(SoftwareName, 10), versions=make_set(SoftwareVersion, 10), kb_ids=make_set(RecommendedSecurityUpdateId, 10), cvss=any(CvssScore), exploit=any(IsExploitAvailable), platform=any(OSPlatform), osv=any(OSVersion), vector=any(CvssVector), epss=any(EpssScore), pub=any(PublishedDate), vulndesc=any(vulndesc) by CveId
+| project CveId, sev, products, versions, kb_ids, cvss, exploit, platform, osv, vector, epss, pub, vulndesc
 | sort by cvss desc, CveId asc
 | take {top}"""
 
@@ -296,6 +296,23 @@ class DeviceToCveEnricher(Enricher):
         ):
             if values:
                 data[key] = ", ".join(values)
+        # TVM KB enrichment (live-probed columns; a missed leftouter join
+        # yields Nones — omit, never clobber values a prior run stamped).
+        vulndesc = str(row.get("vulndesc") or "").strip()
+        if vulndesc:
+            data["description"] = vulndesc
+            title = title_from_description(vulndesc)
+            if title:
+                data["title"] = title
+        for field, column in (
+            ("cvss_vector", "vector"),
+            ("published_date", "pub"),
+        ):
+            value = str(row.get(column) or "").strip()
+            if value:
+                data[field] = value
+        if row.get("epss") is not None:
+            data["epss_score"] = str(row.get("epss"))
         return Cve(**data)
 
     @staticmethod

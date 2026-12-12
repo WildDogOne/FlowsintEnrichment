@@ -10,7 +10,7 @@ network.
 
 ```bash
 make dev-setup   # venv + upstream 1.2.14 packages editable (cloned to .upstream/)
-make test        # 222 tests, client + graph service mocked
+make test        # 225 tests, client + graph service mocked
 ```
 
 ## Enrichers
@@ -18,7 +18,7 @@ make test        # 222 tests, client + graph service mocked
 | Name | Graph result | Method |
 |---|---|---|
 | `username_to_devices` | `Username` → `Device` + `LOGGED_ON_TO` | one aggregated `DeviceLogonEvents` hunting query per username (never raw rows) |
-| `cve_to_devices` | `CVE` → `Device` + `AFFECTS` | one aggregated `DeviceTvmSoftwareVulnerabilities` query per CVE + leftouter join to the TVM KB (CVSS, exploit availability) |
+| `cve_to_devices` | `CVE` → `Device` + `AFFECTS` | one aggregated `DeviceTvmSoftwareVulnerabilities` query per CVE + leftouter join to the TVM KB (CVSS, EPSS, exploit availability, title/description, vector, published date) |
 | `device_to_users` | `Device` → `Username` + `LOGGED_ON_TO` | inverse of `username_to_devices`: same table/query shape, aggregated per account |
 | `device_to_cve` | `Device` → `CVE` + `AFFECTS` | inverse of `cve_to_devices`: same tables/join, aggregated per CVE, highest CVSS first |
 | `ip_to_devices` | `Ip` → `Device` + `CONTACTED` | one aggregated `DeviceNetworkEvents` hunting query per IP — which internal devices actually talked to it (beacons out AND connection attempts in) |
@@ -49,7 +49,11 @@ was typed, and a lowercase `cve-2021-34527` node would get a duplicate
 uppercase node from the enricher with the edges on the duplicate. CVSS score,
 exploit availability and rolled-up severity are stamped onto the CVE node
 itself (only when the query actually returned evidence), affected software/
-versions/KB ids and OS version onto the `Device` nodes. A failed query is
+versions/KB ids and OS version onto the `Device` nodes. The CVE node also
+carries the TVM KB metadata: **title** (first sentence of the KB description —
+the KB has no title column), full description (truncated to 800 chars), **EPSS
+score** (exploit-prediction probability, complements CVSS), CVSS vector and
+publication date. A failed query is
 FAILED, never "zero affected devices".
 
 The `cve` entity type is **defined in code** (`custom/cve/cve_type.py`,
@@ -87,7 +91,8 @@ MERGE key). Case variants of one account are merged into a single node.
 hundreds of open CVEs; the query sorts by CVSS desc so the cap keeps the most
 dangerous), `min_severity` (all / medium+ / high+ / critical). CVE ids come
 back canonical uppercase from the TVM data and merge with what `cve_to_devices`
-wrote; KB metadata (severity/CVSS/exploit) is stamped on the CVE nodes and
+wrote; KB metadata (severity/CVSS/exploit + title/description/EPSS/vector/
+published date) is stamped on the CVE nodes and
 `os`/`os_version` are back-filled on the device node — only when the query
 returned evidence.
 

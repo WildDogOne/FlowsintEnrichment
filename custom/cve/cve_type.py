@@ -34,6 +34,24 @@ from flowsint_types.registry import flowsint_type
 
 CVE_ID_PATTERN = re.compile(r"^CVE-\d{4}-\d{4,7}$")
 
+# The TVM KB has no title column — VulnerabilityDescription opens with a
+# "Summary: ..." sentence, which we lift into a short title. Cap keeps the
+# graph UI legible.
+TITLE_MAX_CHARS = 140
+
+
+def title_from_description(description: Optional[str]) -> Optional[str]:
+    """First sentence of the KB description, 'Summary:' prefix stripped."""
+    text = str(description or "").strip()
+    if not text:
+        return None
+    if text.lower().startswith("summary:"):
+        text = text[len("summary:"):].strip()
+    sentence = re.split(r"(?<=[.!?])\s", text, maxsplit=1)[0].strip()
+    if len(sentence) > TITLE_MAX_CHARS:
+        sentence = sentence[: TITLE_MAX_CHARS - 1].rstrip() + "…"
+    return sentence or None
+
 # Graph color coding by Defender TVM severity (UI reads the nodeColor node
 # property). Critical uses the same red the old CVE custom type had.
 SEVERITY_COLORS = {
@@ -116,6 +134,27 @@ class Cve(FlowsintType):
         None,
         description="Whether public exploit code exists (Defender TVM KB)",
         title="Exploit Available",
+    )
+    title: Optional[str] = Field(
+        None,
+        description="Short vulnerability title (first sentence of the TVM KB description)",
+        title="Title",
+    )
+    description: Optional[str] = Field(
+        None,
+        description="Vulnerability description from the TVM KB (truncated to 800 chars)",
+        title="Description",
+    )
+    epss_score: Optional[str] = Field(
+        None,
+        description="EPSS exploit-prediction probability, 0..1 (TVM KB) — complements CVSS severity",
+        title="EPSS Score",
+    )
+    cvss_vector: Optional[str] = Field(
+        None, description="CVSS vector string from the TVM KB", title="CVSS Vector"
+    )
+    published_date: Optional[str] = Field(
+        None, description="CVE publication date (TVM KB)", title="Published"
     )
     source: Optional[str] = Field(
         None, description="Source of the CVE information", title="Source"

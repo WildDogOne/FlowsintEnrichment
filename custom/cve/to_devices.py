@@ -36,7 +36,7 @@ from flowsint_core.core.logger import Logger
 from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_types.device import Device
 
-from ..cve.cve_type import Cve, create_cve_node
+from ..cve.cve_type import Cve, create_cve_node, title_from_description
 from ..xdr.client import MsXdrClient, XdrError, kql_str
 from ..xdr.params import xdr_params
 from ..xdr.vault import (
@@ -53,10 +53,10 @@ SEVERITY_RANK = {"Informational": 0, "Low": 1, "Medium": 2, "High": 3, "Critical
 
 QUERY_TEMPLATE = r"""let target = {target};
 let hits = DeviceTvmSoftwareVulnerabilities | where CveId =~ target;
-let kb = DeviceTvmSoftwareVulnerabilitiesKB | where CveId =~ target | project CveId, CvssScore, IsExploitAvailable;
+let kb = DeviceTvmSoftwareVulnerabilitiesKB | where CveId =~ target | project CveId, CvssScore, IsExploitAvailable, CvssVector, EpssScore, PublishedDate, vulndesc=substring(VulnerabilityDescription, 0, 800);
 hits | join kind=leftouter (kb) on CveId
-| summarize sev=make_set(VulnerabilitySeverityLevel, 5), products=make_set(SoftwareName, 10), versions=make_set(SoftwareVersion, 10), kb_ids=make_set(RecommendedSecurityUpdateId, 10), cvss=any(CvssScore), exploit=any(IsExploitAvailable), osv=any(OSVersion) by DeviceName, OSPlatform
-| project DeviceName, OSPlatform, osv, sev, products, versions, kb_ids, cvss, exploit
+| summarize sev=make_set(VulnerabilitySeverityLevel, 5), products=make_set(SoftwareName, 10), versions=make_set(SoftwareVersion, 10), kb_ids=make_set(RecommendedSecurityUpdateId, 10), cvss=any(CvssScore), exploit=any(IsExploitAvailable), osv=any(OSVersion), vector=any(CvssVector), epss=any(EpssScore), pub=any(PublishedDate), vulndesc=any(vulndesc) by DeviceName, OSPlatform
+| project DeviceName, OSPlatform, osv, sev, products, versions, kb_ids, cvss, exploit, vector, epss, pub, vulndesc
 | sort by DeviceName asc
 | take {top}"""
 
@@ -258,6 +258,23 @@ class CveToDevicesEnricher(Enricher):
             values = [row.get(column) for row in rows if row.get(column) is not None]
             if values:
                 meta[key] = any(values) if key == "exploit_available" else str(values[0])
+        # KB metadata columns (live-probed): identical per CVE across device
+        # rows, so first non-empty wins. Omit absent ones — never clobber.
+        for key, column in (("cvss_vector", "vector"), ("published_date", "pub")):
+            values = [str(row.get(column) or "").strip() for row in rows]
+            values = [v for v in values if v]
+            if values:
+                meta[key] = values[0]
+        epss = [row.get("epss") for row in rows if row.get("epss") is not None]
+        if epss:
+            meta["epss_score"] = str(epss[0])
+        descs = [str(row.get("vulndesc") or "").strip() for row in rows]
+        descs = [d for d in descs if d]
+        if descs:
+            meta["description"] = descs[0]
+            title = title_from_description(descs[0])
+            if title:
+                meta["title"] = title
         return meta
 
     @staticmethod

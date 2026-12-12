@@ -19,6 +19,10 @@ SAMPLE_ROWS = [
         "exploit": True,
         "platform": "Windows10",
         "osv": "10.0.19041.1288",
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H",
+        "epss": 0.93999,
+        "pub": "2021-08-11T00:00:00Z",
+        "vulndesc": "Summary: Microsoft Exchange Server remote code execution vulnerability. Failed to properly sanitize web request strings.",
     },
     {
         "CveId": "CVE-2026-142748",
@@ -30,6 +34,13 @@ SAMPLE_ROWS = [
         "exploit": False,
         "platform": "Windows10",
         "osv": "10.0.19045.6456",
+        # KB join missed for this one — every KB column None (leftouter):
+        # the mapper must OMIT the fields, never write Nones over a node a
+        # prior cve_to_devices run already stamped.
+        "vector": None,
+        "epss": None,
+        "pub": None,
+        "vulndesc": None,
     },
 ]
 
@@ -121,6 +132,14 @@ def test_query_shape_matches_live_probe():
     assert "join kind=leftouter" in query
     # aggregated PER CVE in the inverse direction (forward aggregates per device)
     assert "by CveId" in query
+    # platform/osv must stay projected — _with_tvm_os back-fills the Device node
+    assert "platform=any(OSPlatform)" in query
+    assert "osv=any(OSVersion)" in query
+    # live-probed KB metadata columns ('desc' is reserved — alias is 'vulndesc')
+    assert "vulndesc=substring(VulnerabilityDescription, 0, 800)" in query
+    assert "vector=any(CvssVector)" in query
+    assert "epss=any(EpssScore)" in query
+    assert "pub=any(PublishedDate)" in query
     # live-verified: multi-column `sort by` is accepted; highest CVSS survives
     # the take cap
     assert "| sort by cvss desc, CveId asc" in query
@@ -169,8 +188,39 @@ def test_kb_miss_does_not_null_forward_stamped_metadata():
     cve = DeviceToCveEnricher._to_cve(row)
     assert cve is not None
     unset = {"severity", "cvss_score", "exploit_available", "xdr_affected_products",
-             "xdr_affected_versions", "xdr_kb_ids"}
+             "xdr_affected_versions", "xdr_kb_ids",
+             "title", "description", "epss_score", "cvss_vector", "published_date"}
     assert not (cve.model_fields_set & unset)  # absent from SET, existing props survive
+
+
+def test_kb_columns_land_on_the_cve_node():
+    """Live-probed KB columns (EpssScore, CvssVector, PublishedDate,
+    VulnerabilityDescription) ride onto the CVE node; the title is derived
+    from the description's leading Summary sentence."""
+    cve = DeviceToCveEnricher._to_cve(SAMPLE_ROWS[0])
+    assert cve.epss_score == "0.93999"
+    assert cve.cvss_vector == "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"
+    assert cve.published_date == "2021-08-11T00:00:00Z"
+    assert cve.description.startswith("Summary: Microsoft Exchange")
+    assert cve.title == "Microsoft Exchange Server remote code execution vulnerability."
+    # KB-missed row (all KB columns None): fields omitted, not None-stamped
+    cve2 = DeviceToCveEnricher._to_cve(SAMPLE_ROWS[1])
+    assert not (cve2.model_fields_set & {"title", "description", "epss_score", "cvss_vector", "published_date"})
+
+
+def test_title_from_description_variants():
+    from flowsint_enrichers.custom.cve.cve_type import title_from_description
+
+    assert title_from_description(None) is None
+    assert title_from_description("   ") is None
+    assert title_from_description("Summary: A flaw in X allows Y. More detail follows.") == (
+        "A flaw in X allows Y."
+    )
+    assert title_from_description("No summary prefix here. Second sentence.") == (
+        "No summary prefix here."
+    )
+    long_title = title_from_description("Summary: " + "word " * 100)
+    assert long_title.endswith("…") and len(long_title) == 140
 
 
 def test_query_escapes_injected_quotes():
