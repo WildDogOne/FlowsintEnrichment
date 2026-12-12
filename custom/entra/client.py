@@ -8,10 +8,13 @@ Auth is client-credentials (app-only) against Entra ID against the SAME Graph
 host as the XDR enrichers (`graph.microsoft.com/v1.0`), so the token flow is
 deliberately identical; only the endpoints and required app permissions differ:
 
-- /users/<upn-or-id> ($select incl. signInActivity): User.Read.All, and the
-  signInActivity property additionally needs Policy.Read.All.
+- /users/<id>: User.Read.All. The signInActivity property additionally
+  needs AuditLog.Read.All (MS docs) and resolves ONLY against a GUID key —
+  a UPN key 400s ("Get By Key only supports UserId and the key has to be a
+  valid Guid").
 - /users/<id>/authentication/methods: UserAuthenticationMethod.Read.All.
-- /auditLogs/directoryAudits: DirectoryAudit.Read.All.
+- /auditLogs/directoryAudits: AuditLog.Read.All (live role list; the scoped
+  DirectoryAudit.Read.All is the documented alternative, unprobed here).
 
 The app registration in the Flowsint ENTRA_* vault keys must have these with
 admin consent; a missing one surfaces as HTTP 403 and the enricher degrades

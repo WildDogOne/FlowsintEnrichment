@@ -5,6 +5,7 @@ endpoint/filter shapes mirrored here were live-probed app-only on 12.12.
 (see custom/username/to_reset_evidence.py docstring).
 """
 
+import copy
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -52,6 +53,12 @@ USER_BODY = {
         "forceChangePasswordNextSignIn": True,
         "forceChangePasswordNextSignInWithMfa": False,
     },
+    # NO signInActivity here: live-probed it only resolves against the
+    # object Guid (UPN key 400s "Get By Key ... valid Guid") — separate call:
+}
+
+SIGNIN_BODY = {
+    "id": OBJECT_ID,
     "signInActivity": {
         "lastSignInDateTime": "2026-12-09T17:30:00Z",
         # 1900 sentinel = "never" — must NOT be stored as a timestamp
@@ -176,16 +183,18 @@ class FakeClient:
         audits=None,
         audits_exhausted=True,
         user_error=None,
-        full_select_error=None,
+        signin_error=None,
+        signin_body=_UNSET,
         methods_error=None,
         audits_error=None,
     ):
         self.user_body = USER_BODY if user_body is _UNSET else user_body
+        self.signin_body = SIGNIN_BODY if signin_body is _UNSET else signin_body
         self.methods = methods if methods is not None else METHODS
         self.audits = audits if audits is not None else AUDITS
         self.audits_exhausted = audits_exhausted
         self.user_error = user_error
-        self.full_select_error = full_select_error
+        self.signin_error = signin_error
         self.methods_error = methods_error
         self.audits_error = audits_error
         self.gets: list = []
@@ -200,18 +209,19 @@ class FakeClient:
 
     def graph_get(self, path, params=None):
         self.gets.append((path, params))
+        if path == f"/users/{OBJECT_ID}":
+            # signInActivity call — ONLY ever made with the object Guid key
+            assert "signInActivity" in (params or {}).get("$select", "")
+            if self.signin_error:
+                raise self.signin_error
+            return copy.deepcopy(self.signin_body)
         if path.startswith("/users/"):
             if self.user_error:
                 raise self.user_error
-            select = (params or {}).get("$select", "")
-            if self.full_select_error and "signInActivity" in select:
-                raise self.full_select_error
+            assert "signInActivity" not in (params or {}).get("$select", "")
             if self.user_body is None:
                 return None  # 404
-            if "signInActivity" not in select:
-                # Graph returns ONLY the selected properties
-                return {k: v for k, v in self.user_body.items() if k != "signInActivity"}
-            return self.user_body
+            return copy.deepcopy(self.user_body)
         raise AssertionError(f"unexpected graph_get path: {path}")
 
     def graph_get_collection(self, path, params=None, max_items=500):
@@ -342,8 +352,13 @@ async def test_request_shapes(monkeypatch):
 
     path, params = fake.gets[0]
     assert path == f"/users/jsmith@corp.example"  # @ verbatim, case preserved
-    assert "signInActivity" in params["$select"]
+    # signInActivity NEVER in the UPN-key call (400s there — live-probed)
+    assert "signInActivity" not in params["$select"]
     assert "passwordProfile" in params["$select"]
+
+    signin_path, signin_params = fake.gets[1]
+    assert signin_path == f"/users/{OBJECT_ID}"  # by object Guid only
+    assert signin_params["$select"] == "id,signInActivity"
 
     methods_path, _, _ = fake.collections[0]
     assert methods_path == f"/users/{OBJECT_ID}/authentication/methods"
@@ -535,22 +550,36 @@ async def test_not_found_is_distinct_from_failed(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# signInActivity / Policy.Read.All fallback (live-probed 400 quirk)
+# signInActivity by Guid — degradation when that call fails (live-probed:
+# UPN key 400s "Get By Key ... valid Guid", Guid key 200s)
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_signin_activity_400_falls_back_without_property(monkeypatch):
+async def test_signin_activity_failure_degrades(monkeypatch):
     fake = FakeClient(
-        full_select_error=EntraError(
+        signin_error=EntraError(
             "HTTP 400: Get By Key only supports UserId and the key has to be a valid Guid"
         )
     )
     created, logged = await _run(monkeypatch, fake)
     props = _props(created[0])
-    assert len(fake.gets) == 2  # full $select, then retry without signInActivity
-    assert "signInActivity" not in fake.gets[1][1]["$select"]
+    assert len(fake.gets) == 2  # UPN lookup + signInActivity-by-Guid attempt
+    assert fake.gets[1][0] == f"/users/{OBJECT_ID}"
     assert "entra_last_sign_in" not in props  # degraded, stays open
     assert props["entra_force_change_password"] is True  # other facts survive
-    assert any("Policy.Read.All" in m for m in logged)
+    assert any("AuditLog.Read.All" in m for m in logged)
+
+
+@pytest.mark.asyncio
+async def test_signin_activity_absent_body_stays_silent(monkeypatch):
+    # plausible live case: tenant without Entra P1/P2 — the GUID call returns
+    # 200 but no signInActivity key. Facts stay absent, no degradation noise.
+    fake = FakeClient(signin_body={"id": OBJECT_ID})
+    created, logged = await _run(monkeypatch, fake)
+    props = _props(created[0])
+    assert "entra_last_sign_in" not in props
+    assert "entra_last_successful_sign_in" not in props
+    assert props["entra_object_id"] == OBJECT_ID  # other facts unaffected
+    assert not any("signInActivity" in m for m in logged)
 
 
 # ---------------------------------------------------------------------------
@@ -606,19 +635,19 @@ async def test_duplicate_username_queried_once(monkeypatch):
     await enricher.scan(
         [Username(value="jsmith@corp.example"), Username(value="jsmith@corp.example")]
     )
-    assert len(fake.gets) == 1
+    assert len(fake.gets) == 2  # UPN + signInActivity-by-Guid, not doubled
     assert len(fake.collections) == 2  # methods + audits, not doubled
 
 
 @pytest.mark.asyncio
-async def test_throttle_between_the_three_calls(monkeypatch, throttle_sleeps):
+async def test_throttle_between_the_four_calls(monkeypatch, throttle_sleeps):
     fake = FakeClient()
     monkeypatch.setattr(
         "flowsint_enrichers.custom.username.to_reset_evidence.MsEntraClient", fake
     )
     enricher = make_enricher()
     await enricher.scan([Username(value="jsmith@corp.example")])
-    assert len(throttle_sleeps) == 2  # three calls, two gaps
+    assert len(throttle_sleeps) == 3  # four calls, three gaps
 
 
 @pytest.mark.asyncio

@@ -20,12 +20,24 @@ tenant app registration, via custom/entra/client.py — required app
 permissions with admin consent):
 
 1. GET /v1.0/users/<upn-or-id>?$select=id,displayName,accountEnabled,
-     passwordPolicies,onPremisesLastSyncDateTime,passwordProfile,signInActivity
-   -> User.Read.All. CAUGHT BY THE PROBE: `signInActivity` in $select 400s
-      with the misleading message "Get By Key only supports UserId and the
-      key has to be a valid Guid" when the app lacks Policy.Read.All — the
-      enricher then retries without signInActivity and degrades (the
-      entra_last_* properties stay absent).
+     passwordPolicies,onPremisesLastSyncDateTime,passwordProfile
+   + GET /v1.0/users/<objectGuid>?$select=id,signInActivity
+   -> User.Read.All. CAUGHT BY THE PROBE (12.12, exact body): requesting
+      signInActivity with a UPN key answers
+      HTTP 400 {"error":{"code":"400","message":"Get By Key only supports
+      UserId and the key has to be a valid Guid",...}} — and the message is
+      LITERALLY true: the same $select against the same user by object-Guid
+      returns 200 with real signInActivity data. It is NOT a permission
+      error (the tenant app's token roles include AuditLog.Read.All AND
+      Policy.Read.All). Per MS docs the property requires AuditLog.Read.All
+      (+ Entra P1/P2); note the live role list shows this app holds
+      AuditLog.Read.All, not the scoped DirectoryAudit.Read.All — whether
+      DirectoryAudit.Read.All alone satisfies signInActivity is UNPROVEN,
+      do not swap grants on this code's authority. Implementation: fetch
+      the user by UPN WITHOUT signInActivity, then signInActivity by the
+      returned object Guid; if that second call fails (e.g. a tenant whose
+      app lacks AuditLog.Read.All) the enricher degrades — entra_last_*
+      stay absent and the graph message names AuditLog.Read.All.
    -> Guest UPNs contain `#EXT#`: the raw `#` truncates the request path
       (404 for an existing user) while percent-encoding the `@` makes Graph
       parse the key as a Guid (400). custom/entra/client.encode_path keeps
@@ -58,7 +70,10 @@ permissions with admin consent):
 3. GET /v1.0/auditLogs/directoryAudits?$filter=activityDateTime gt <ISO> and
      activityDateTime lt <ISO> and targetResources/any(t:t/id eq '<guid>')
      &$top=100 (+ @odata.nextLink paging)
-   -> DirectoryAudit.Read.All. Target-guid filter verified working.
+   -> AuditLog.Read.All (live-verified: the tenant app's token roles carry
+      it; DirectoryAudit.Read.All is the scoped replacement but was NOT in
+      the role list, so it is unproven here). Target-guid filter verified
+      working.
       CAUGHT BY THE PROBE: an `activityType eq ...` filter 400s (BadRequest) —
       filter activityDisplayName client-side. The startedDateTime/
       endedDateTime query params are IGNORED by this API version — the time
@@ -127,13 +142,15 @@ MIN_REQUEST_INTERVAL_SECONDS = 1.0
 # Audit paging cap per account; hitting it disables validated negatives.
 MAX_AUDIT_ROWS = 1000
 
-# $select for endpoint 1; signInActivity is dropped on the Policy.Read.All
-# 400 fallback (see module docstring).
-USER_SELECT_FULL = (
+# $select for the UPN-key call of endpoint 1. signInActivity is NOT in it:
+# live-probed 12.12 it 400s against a UPN key ("Get By Key only supports
+# UserId and the key has to be a valid Guid" — literally true, the same
+# $select by object Guid returns 200) and is fetched separately by Guid.
+USER_SELECT = (
     "id,displayName,accountEnabled,passwordPolicies,"
-    "onPremisesLastSyncDateTime,passwordProfile,signInActivity"
+    "onPremisesLastSyncDateTime,passwordProfile"
 )
-USER_SELECT_NO_SIGNIN = USER_SELECT_FULL.replace(",signInActivity", "")
+SIGNIN_SELECT = "id,signInActivity"
 
 # activityDisplayName values (client-side filter — activityType 400s).
 ADMIN_RESET = "Reset password (by admin)"
@@ -309,9 +326,32 @@ class UsernameToResetEvidenceEnricher(Enricher):
             state["user"] = user
             object_id = str(user.get("id") or "")
             if not object_id:
-                # Without the guid neither endpoint 2 nor 3 can be scoped.
+                # Without the guid neither signInActivity nor endpoint 2/3
+                # can be scoped.
                 state["user_error"] = "no-object-id"
                 continue
+
+            # signInActivity ONLY resolves against the object Guid (UPN key
+            # 400s — see module docstring); merge it onto the user facts.
+            time.sleep(MIN_REQUEST_INTERVAL_SECONDS)
+            calls += 1
+            try:
+                signin = client.graph_get(
+                    f"/users/{object_id}", {"$select": SIGNIN_SELECT}
+                )
+                if signin and signin.get("signInActivity"):
+                    user["signInActivity"] = signin["signInActivity"]
+                elif signin is None:
+                    # GUID 404 between the two calls (deleted/re-created
+                    # account) — same degradation path as an error.
+                    state["signin_activity_unavailable"] = True
+            except EntraError as e:
+                Logger.error(
+                    self.sketch_id,
+                    {"message": f"username_to_reset_evidence: signInActivity lookup failed "
+                                f"for '{username.value}': {e} (missing AuditLog.Read.All?)"},
+                )
+                state["signin_activity_unavailable"] = True
 
             time.sleep(MIN_REQUEST_INTERVAL_SECONDS)
             calls += 1
@@ -378,31 +418,24 @@ class UsernameToResetEvidenceEnricher(Enricher):
     def _fetch_user(
         self, client: MsEntraClient, upn: str, state: Dict[str, Any]
     ) -> Optional[Dict[str, Any]]:
-        """Endpoint 1 with the Policy.Read.All fallback (see module docstring)."""
-        body = None
+        """Endpoint 1 by UPN key — WITHOUT signInActivity in the $select.
+
+        Live-probed 12.12: signInActivity against a UPN key 400s with
+        {"code":"400","message":"Get By Key only supports UserId and the key
+        has to be a valid Guid"} — the message is literally true (the same
+        $select by object Guid returns 200), so the property is fetched in
+        a second call by Guid, not by retrying variants here.
+        """
         try:
-            body = client.graph_get(f"/users/{upn}", {"$select": USER_SELECT_FULL})
+            body = client.graph_get(f"/users/{upn}", {"$select": USER_SELECT})
         except EntraError as e:
-            # signInActivity without Policy.Read.All 400s with a misleading
-            # "Get By Key" message — retry without the property, degrade.
             Logger.error(
                 self.sketch_id,
-                {"message": f"username_to_reset_evidence: user lookup with signInActivity "
-                            f"failed for '{upn}': {e}; retrying without signInActivity "
-                            "(cause may be a missing Policy.Read.All app permission)"},
+                {"message": f"username_to_reset_evidence: user lookup failed for "
+                            f"'{upn}': {e}"},
             )
-            try:
-                body = client.graph_get(f"/users/{upn}", {"$select": USER_SELECT_NO_SIGNIN})
-            except EntraError as retry_error:
-                Logger.error(
-                    self.sketch_id,
-                    {"message": f"username_to_reset_evidence: user lookup failed for "
-                                f"'{upn}': {retry_error}"},
-                )
-                state["user_error"] = "failed"
-                return None
-            if body is not None:
-                state["signin_activity_unavailable"] = True
+            state["user_error"] = "failed"
+            return None
         if body is None:
             state["user_error"] = "not-found"
         return body
@@ -628,8 +661,8 @@ class UsernameToResetEvidenceEnricher(Enricher):
             return
         if state.get("signin_activity_unavailable"):
             self.log_graph_message(
-                f"signInActivity unavailable for '{username.value}' (app permission "
-                "Policy.Read.All missing) — entra_last_* stay open."
+                f"signInActivity unavailable for '{username.value}' (needs "
+                "AuditLog.Read.All + Entra P1/P2) — entra_last_* stay open."
             )
         if state.get("methods") is None:
             self.log_graph_message(
