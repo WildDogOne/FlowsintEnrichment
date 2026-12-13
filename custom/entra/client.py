@@ -13,8 +13,9 @@ deliberately identical; only the endpoints and required app permissions differ:
   a UPN key 400s ("Get By Key only supports UserId and the key has to be a
   valid Guid").
 - /users/<id>/authentication/methods: UserAuthenticationMethod.Read.All.
-- /auditLogs/directoryAudits: AuditLog.Read.All (live role list; the scoped
-  DirectoryAudit.Read.All is the documented alternative, unprobed here).
+- /auditLogs/directoryAudits: AuditLog.Read.All (live role list; the
+  least-privileged grant — no scoped directory-audit permission exists,
+  Directory.Read.All is the broader alternative).
 
 The app registration in the Flowsint ENTRA_* vault keys must have these with
 admin consent; a missing one surfaces as HTTP 403 and the enricher degrades

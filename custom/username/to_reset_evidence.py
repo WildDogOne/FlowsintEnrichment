@@ -30,10 +30,10 @@ permissions with admin consent):
       returns 200 with real signInActivity data. It is NOT a permission
       error (the tenant app's token roles include AuditLog.Read.All AND
       Policy.Read.All). Per MS docs the property requires AuditLog.Read.All
-      (+ Entra P1/P2); note the live role list shows this app holds
-      AuditLog.Read.All, not the scoped DirectoryAudit.Read.All — whether
-      DirectoryAudit.Read.All alone satisfies signInActivity is UNPROVEN,
-      do not swap grants on this code's authority. Implementation: fetch
+      (+ Entra P1/P2). There is NO scoped directory-audit permission —
+      "DirectoryAudit.Read.All" is not a real Graph permission (verified
+      against MS docs 13.12); AuditLog.Read.All IS the least-privileged
+      grant for audit logs (Directory.Read.All also works). Implementation: fetch
       the user by UPN WITHOUT signInActivity, then signInActivity by the
       returned object Guid; if that second call fails (e.g. a tenant whose
       app lacks AuditLog.Read.All) the enricher degrades — entra_last_*
@@ -78,9 +78,9 @@ permissions with admin consent):
      activityDateTime lt <ISO> and targetResources/any(t:t/id eq '<guid>')
      &$top=100 (+ @odata.nextLink paging)
    -> AuditLog.Read.All (live-verified: the tenant app's token roles carry
-      it; DirectoryAudit.Read.All is the scoped replacement but was NOT in
-      the role list, so it is unproven here). Target-guid filter verified
-      working.
+      it — this is THE grant for directoryAudits, least-privileged; no
+      scoped directory-audit permission exists). Target-guid filter
+      verified working.
       CAUGHT BY THE PROBE: an `activityType eq ...` filter 400s (BadRequest) —
       filter activityDisplayName client-side. The startedDateTime/
       endedDateTime query params are IGNORED by this API version — the time

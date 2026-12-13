@@ -41,8 +41,8 @@ custom/entra/client.py):
 3. GET /v1.0/auditLogs/directoryAudits?$filter=activityDateTime gt <ISO> and
      activityDateTime lt <ISO> and targetResources/any(t:t/id eq '<guid>')
      and (activityDisplayName eq '...' or ...)  &$top=100 (+ nextLink paging)
-   -> AuditLog.Read.All (live role list; scoped DirectoryAudit.Read.All
-      unprobed). Facts probed 12.12:
+   -> AuditLog.Read.All (live role list; the least-privileged grant — no
+      scoped directory-audit permission exists). Facts probed 12.12:
       - the server-side activityDisplayName eq / or-filter IS honored
         (bogus-name control returned 0 rows) — unlike the BROKEN
         activityType filter (400), so lifecycle rows are pre-filtered
