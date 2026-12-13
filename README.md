@@ -4,29 +4,32 @@ Custom [Flowsint](https://flowsint.io) enrichers, shipped as an **overlay image*
 the upstream `ghcr.io/flowsint/flowsint-api` (pinned **1.2.14** — bump
 `FLOWSINT_VERSION` and rebuild on every upstream bump, never fork upstream). First integration: **Microsoft Defender XDR**
 advanced hunting — it only talks to your own tenant's API, so no data leaves your
-network.
+network. Second integration: **Microsoft Entra ID** (the `username_to_reset_evidence` /
+`username_to_mfa_methods` pair — password-reset and MFA evidence on Username nodes).
 
 ## Quick start
 
 ```bash
 make dev-setup   # venv + upstream 1.2.14 packages editable (cloned to .upstream/)
-make test        # 226 tests, client + graph service mocked
+make test        # 272 tests, client + graph service mocked
 ```
 
 ## Enrichers
 
-| Name | Graph result | Method |
-|---|---|---|
-| `username_to_devices` | `Username` → `Device` + `LOGGED_ON_TO` | one aggregated `DeviceLogonEvents` hunting query per username (never raw rows) |
-| `cve_to_devices` | `CVE` → `Device` + `AFFECTS` | one aggregated `DeviceTvmSoftwareVulnerabilities` query per CVE + leftouter join to the TVM KB (CVSS, EPSS, exploit availability, title/description, vector, published date) |
-| `device_to_users` | `Device` → `Username` + `LOGGED_ON_TO` | inverse of `username_to_devices`: same table/query shape, aggregated per account |
-| `device_to_cve` | `Device` → `CVE` + `AFFECTS` | inverse of `cve_to_devices`: same tables/join, aggregated per CVE, highest CVSS first |
-| `ip_to_devices` | `Ip` → `Device` + `CONTACTED` | one aggregated `DeviceNetworkEvents` hunting query per IP — which internal devices actually talked to it (beacons out AND connection attempts in) |
-| `ip_to_geo` | back-fills `country`/`city`/`isp` on the `Ip` node | one aggregated `CloudAppEvents` query per IP — geo/ISP from OUR OWN tenant's M365 telemetry, no third-party geo, no IOC exposure |
-| `file_to_devices` | `File` → `Device` + `OBSERVED_ON` | one aggregated `DeviceFileEvents` query per file — matched by the best hash the node carries (SHA256 > SHA1 > MD5, case-insensitive), filename fallback only when hashless; missing hash fields back-filled on the File node |
-| `username_to_processes` | `Username` → `File` + `EXECUTED` | one aggregated `DeviceProcessEvents` query per account, grouped by lowercased process filename (no `Process` type upstream — processes are `File` nodes; exec evidence + devices ride on the node) |
-| `username_to_signins` | `Username` → `Ip`/`Application`/`UserAgent` + `ROAMED_FROM`/`SIGNED_IN_VIA`/`TRIED_LOGON`/`USES_UA` | two aggregated queries per account (`IdentityLogonEvents` by IP×app×success/fail + `CloudAppEvents` by User-Agent) — the Token-Replay graph in one click; enricher never writes `ATTACKED` (attribution is a human call) |
-| `*_to_xdr_case` (5: `ip_`, `file_`, `domain_`, `website_`, `username_`) | IoC → `Alert` + `Case`, edges `<IoC> -[DETECTED_IN]-> Alert -[PART_OF_CASE]-> Case` | ONE `alerts_v2` window per scan (newest-first `$skip` paging), per-type evidence matchers in Python (hash-first for files, subdomain rule for domains, bare-name guard for accounts); Alert nodes carry title/severity/category/product/status/times + description (500-char cap) + MITRE techniques + threat family; Alert/Case nodes severity color-coded |
+| Name | Input | Output | Method |
+|---|---|---|---|
+| `username_to_devices` | `Username` (UPN, `DOMAIN\user`, case variants) | `Device` nodes + `LOGGED_ON_TO` (logon evidence on the device nodes) | one aggregated `DeviceLogonEvents` hunting query per username (never raw rows) |
+| `cve_to_devices` | `CVE` (canonical uppercase id — it is the MERGE key) | `Device` nodes + `AFFECTS`; CVE node stamped CVSS/EPSS/KB metadata, severity color-coded | one aggregated `DeviceTvmSoftwareVulnerabilities` query per CVE + leftouter join to the TVM KB (CVSS, EPSS, exploit availability, title/description, vector, published date) |
+| `device_to_users` | `Device` (FQDN or short hostname) | `Username` nodes + `LOGGED_ON_TO` (existing Username nodes reused, not duplicated) | inverse of `username_to_devices`: same table/query shape, aggregated per account |
+| `device_to_cve` | `Device` (FQDN or short hostname) | `CVE` nodes + `AFFECTS` (severity color-coded, CVSS desc); `os`/`os_version` back-filled on the device | inverse of `cve_to_devices`: same tables/join, aggregated per CVE, highest CVSS first |
+| `ip_to_devices` | `Ip` | `Device` nodes + `CONTACTED` (contact count/ports/protocols/accounts on the device nodes) | one aggregated `DeviceNetworkEvents` hunting query per IP — which internal devices actually talked to it (beacons out AND connection attempts in) |
+| `ip_to_geo` | `Ip` | back-fills `country`/`city`/`isp` on the `Ip` node (no new nodes/edges) | one aggregated `CloudAppEvents` query per IP — geo/ISP from OUR OWN tenant's M365 telemetry, no third-party geo, no IOC exposure |
+| `file_to_devices` | `File` (best hash SHA256 > SHA1 > MD5, filename fallback only when hashless) | `Device` nodes + `OBSERVED_ON`; missing hash fields back-filled on the File node | one aggregated `DeviceFileEvents` query per file; every message states the match mode (hash vs filename) |
+| `username_to_processes` | `Username` (UPN/AccountName) | `File` nodes + `EXECUTED` (lowercase filename = MERGE key; ambiguity-gated hash back-fill) | one aggregated `DeviceProcessEvents` query per account, grouped by lowercased process filename (no `Process` type upstream — processes are `File` nodes; exec evidence + devices ride on the node) |
+| `username_to_signins` | `Username` (UPN/AccountName) | `Ip`/`Application`/`UserAgent` nodes + `ROAMED_FROM`/`SIGNED_IN_VIA`/`TRIED_LOGON`/`USES_UA` | two aggregated queries per account (`IdentityLogonEvents` by IP×app×success/fail + `CloudAppEvents` by User-Agent) — the Token-Replay graph in one click; enricher never writes `ATTACKED` (attribution is a human call) |
+| `*_to_xdr_case` (5: `ip_`, `file_`, `domain_`, `website_`, `username_`) | `Ip` / `File` / `Domain` / `Website` / `Username` | `Alert` + `Case` nodes via `DETECTED_IN` / `PART_OF_CASE`, severity color-coded; alerts carry title/severity/MITRE/threat family | ONE `alerts_v2` window per scan (newest-first `$skip` paging), per-type evidence matchers in Python (hash-first for files, subdomain rule for domains, bare-name guard for accounts) |
+| `username_to_reset_evidence` | `Username` (UPN or `fqdn\user`; bare `DOMAIN\user` reported unresolvable) | the SAME username node: Entra facts as properties — force-change flag, last admin/SSPR password reset + initiator, session revocations, `reset_method`, MFA inventory incl. phone country codes; explicit validated negatives | three Entra Graph calls per account (user by UPN, `signInActivity` by object Guid — UPN key 400s, `directoryAudits` target-guid filtered); facts as node PROPERTIES only, never colors/judgement |
+| `username_to_mfa_methods` | `Username` (UPN or `fqdn\user`) | the SAME username node: MFA inventory (method types, fido2/passkey, masked phones + country codes, authenticator devices) + registration/unregistration lifecycle events with initiator IPs | methods endpoint + lifecycle pre-filtered `directoryAudits` per account; inventory parsing shared with `username_to_reset_evidence` (`custom/entra/mfa_facts.py`) so overlapping props never drift |
 
 **`username_to_devices` params:** `days` (default 30, hard-capped at Defender's
 30-day retention), `max_devices` (200, keeps chatty service accounts out of the
@@ -182,12 +185,23 @@ secret. If the Flowsint instance is not on corporate infrastructure, clear the
 data-residency implications (tenant creds + login data) with your security
 team first.
 
+The two Entra enrichers (`username_to_reset_evidence`,
+`username_to_mfa_methods`) follow the same convention with vault keys
+**`ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`, `ENTRA_CLIENT_SECRET`** — an app
+registration carrying `User.Read.All`, `UserAuthenticationMethod.Read.All`
+and `AuditLog.Read.All` (admin consent; `AuditLog.Read.All` also powers
+`directoryAudits` and the `signInActivity` property, which additionally
+needs Entra P1/P2). Same rule: missing vault key = FAILED before any HTTP
+call, never a fake negative.
+
 ## Layout
 
 ```
 custom/                    # COPY'd into flowsint_enrichers/custom/ inside the image
 ├── xdr/                   # MsXdrClient (token + hunting + alerts paging), vault convention,
 │                          # case_types.py (Alert/Case code-defined types), case_base.py (shared *_to_xdr_case base)
+├── entra/                 # MsEntraClient (Graph GET + paging + encode_path), vault convention,
+│                          # mfa_facts.py (shared MFA inventory builder), normalize.py (UPN input)
 ├── cve/                   # Cve type class (code-defined entity type) + cve_to_devices
 ├── device/                # inverse enrichers: device_to_users, device_to_cve
 ├── application/           # Application type class (code-defined, shadows old DB type)
@@ -200,7 +214,8 @@ custom/                    # COPY'd into flowsint_enrichers/custom/ inside the i
 ├── ip/to_xdr_case.py      # ip_to_xdr_case (alerts_v2 evidence matcher)
 ├── website/to_xdr_case.py # website_to_xdr_case (URL alert matcher)
 ├── patches/               # import-time monkeypatches of upstream behavior (see module docstrings)
-└── username/              # username_to_devices, username_to_processes, username_to_signins, username_to_xdr_case
+└── username/              # username_to_devices, username_to_processes, username_to_signins,
+                           # username_to_reset_evidence, username_to_mfa_methods, username_to_xdr_case
 tests/                     # pytest; conftest puts the repo root on flowsint_enrichers.__path__
 Dockerfile                 # FROM upstream:1.2.14 + COPY custom/  (editable install → no pip needed)
 ```
