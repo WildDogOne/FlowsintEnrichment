@@ -42,7 +42,7 @@ class FileToXdrCaseEnricher(XdrCaseEnricherBase):
 
     @classmethod
     def icon(cls) -> Optional[str]:
-        return "shield"
+        return "breach"  # TYPE_TO_ICON key - Case has no own key; ShieldAlert
 
     def _identity(self, item: File) -> str:
         return str(item.filename or "")

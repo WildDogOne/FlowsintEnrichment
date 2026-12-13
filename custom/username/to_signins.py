@@ -120,7 +120,7 @@ class UsernameToSigninsEnricher(Enricher):
 
     @classmethod
     def icon(cls) -> Optional[str]:
-        return "log-in"
+        return "session"  # TYPE_TO_ICON key - sign-ins as sessions (Clock glyph)
 
     @classmethod
     def get_params_schema(cls) -> List[Dict[str, Any]]:

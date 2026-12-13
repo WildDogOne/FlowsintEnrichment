@@ -123,7 +123,7 @@ class UsernameToProcessesEnricher(Enricher):
 
     @classmethod
     def icon(cls) -> Optional[str]:
-        return "processor"
+        return "file"  # TYPE_TO_ICON key - output type (File glyph)
 
     @classmethod
     def get_params_schema(cls) -> List[Dict[str, Any]]:

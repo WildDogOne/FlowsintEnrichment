@@ -410,7 +410,19 @@ shapes re-probed app-only against the tenant before shipping):
   `Bug`, `Globe`, `Box`, `Siren`, `Folder`); the enricher's own `icon()` stays
   a Flowsint TYPE key (`credential` -> Key glyph) because enricher icons go
   through the UI's TYPE_TO_ICON map instead. A test pins the contract.
-  306 tests total (34 new).
+- **All custom enricher sidebar icons fixed the same way.** The registry
+  metadata carries no `type` field for Python enrichers, so `icon()` ALWAYS
+  resolves through `TYPE_TO_ICON` — every kebab/lucide value we shipped
+  (`shield`, `processor`, `log-in`, `shield-key`, `bug`, `globe`, `map-pin`,
+  `file`) showed the FileQuestion fallback. Each `icon()` is now a real TYPE
+  key matching the enricher's primary output: `device` (all four `to_devices`),
+  `username` (`device_to_users`), `file` (`username_to_processes`), `session`
+  (`username_to_signins`), `credential` (`username_to_reset_evidence`),
+  `location` (`ip_to_geo`), `malware` (`device_to_cve` — no cve key, Bug
+  glyph), `breach` (all five `to_xdr_case` — no Case key, ShieldAlert glyph).
+  A registry-wide test asserts every custom enricher's icon is a
+  `TYPE_TO_ICON` key (key set copied from the pinned upstream store).
+  307 tests total (35 new).
 
 ## Planned
 

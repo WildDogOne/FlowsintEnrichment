@@ -108,7 +108,7 @@ class DeviceToUsersEnricher(Enricher):
 
     @classmethod
     def icon(cls) -> Optional[str]:
-        return "shield"
+        return "username"  # TYPE_TO_ICON key - output type (UserPlus glyph)
 
     @classmethod
     def get_params_schema(cls) -> List[Dict[str, Any]]:

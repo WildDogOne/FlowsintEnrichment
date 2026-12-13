@@ -112,7 +112,7 @@ class FileToDevicesEnricher(Enricher):
 
     @classmethod
     def icon(cls) -> Optional[str]:
-        return "file"
+        return "device"  # TYPE_TO_ICON key (enricher sidebar) - output type
 
     @classmethod
     def get_params_schema(cls) -> List[Dict[str, Any]]:

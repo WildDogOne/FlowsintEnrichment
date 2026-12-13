@@ -109,7 +109,7 @@ class IpToGeoEnricher(Enricher):
 
     @classmethod
     def icon(cls) -> Optional[str]:
-        return "map-pin"
+        return "location"  # TYPE_TO_ICON key - MapPin glyph
 
     @classmethod
     def get_params_schema(cls) -> List[Dict[str, Any]]:

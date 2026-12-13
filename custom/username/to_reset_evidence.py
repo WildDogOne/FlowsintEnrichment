@@ -223,7 +223,7 @@ class UsernameToResetEvidenceEnricher(Enricher):
 
     @classmethod
     def icon(cls) -> Optional[str]:
-        return "shield-key"
+        return "credential"  # TYPE_TO_ICON key - Key glyph
 
     @classmethod
     def get_params_schema(cls) -> List[Dict[str, Any]]:

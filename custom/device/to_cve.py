@@ -115,7 +115,7 @@ class DeviceToCveEnricher(Enricher):
 
     @classmethod
     def icon(cls) -> Optional[str]:
-        return "bug"
+        return "malware"  # TYPE_TO_ICON key - no cve key; Bug glyph
 
     @classmethod
     def get_params_schema(cls) -> List[Dict[str, Any]]:
