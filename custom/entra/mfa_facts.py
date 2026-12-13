@@ -1,0 +1,170 @@
+"""Shared Entra authentication-methods parsing for the Username enrichers.
+
+Single source of truth so username_to_reset_evidence and
+username_to_mfa_methods can never drift: overlapping property names
+(mfa_method_types, mfa_method_count, mfa_newest_registration,
+mfa_phone_types, mfa_sms_signin_state, ...) carry IDENTICAL semantics, so
+re-running either enricher MERGE-upserts consistent values onto the node.
+
+Privacy rule (owner decision 12.12, refined same day, stands for both
+enrichers): full phone numbers, email addresses and password-method fields
+are NEVER returned here. The COUNTRY/REGION CODE however must stay viewable
+— a foreign country code registered on a CH account is the investigative
+signal (attacker SIM): mfa_phone_country_codes lists the E.164 codes as
+registered (e.g. "+41,+49"), mfa_phone_masked shows code + first national
+digit only ("+49 1**********"). phoneType and smsSignInState stay as before.
+
+Endpoint facts (live-probed 12.12 app-only): /users/<key>/authentication/
+methods accepts BOTH UPN and object-Guid keys (no signInActivity-style key
+quirk), guest `#EXT#` UPNs work through custom/entra/client.encode_path.
+Methods of type phone/email carry NO createdDateTime — registration-window
+facts only cover methods that report one.
+"""
+
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+import phonenumbers
+
+# signInActivity "never signed in" sentinel (also the pwdLastSet=0 analogue).
+NEVER_YEAR_LIMIT = 1901
+
+
+def parse_iso(value: Any) -> Optional[datetime]:
+    """Parse a Graph ISO-8601 timestamp ('Z' tolerated); None when absent,
+    unparseable, or the 1900 'never' sentinel."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.year < NEVER_YEAR_LIMIT:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def clean_iso(value: Any) -> Optional[str]:
+    return str(value) if parse_iso(value) else None
+
+
+def method_short_name(method: Dict[str, Any]) -> str:
+    """#microsoft.graph.fido2AuthenticationMethod -> fido2 (camelCase kept)."""
+    raw = str(method.get("@odata.type", "")).rsplit(".", 1)[-1]
+    if raw.endswith("AuthenticationMethod"):
+        raw = raw[: -len("AuthenticationMethod")]
+    return raw[:1].lower() + raw[1:]
+
+
+def is_password_method(method: Dict[str, Any]) -> bool:
+    return str(method.get("@odata.type", "")).endswith("passwordAuthenticationMethod")
+
+
+def mfa_methods(methods: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Everything except the password method — the password is not MFA."""
+    return [m for m in methods if not is_password_method(m)]
+
+
+def created_datetimes(methods: List[Dict[str, Any]]) -> List[str]:
+    """Sorted ISO createdDateTime values of the non-password methods that
+    report one (phone/email methods do not — live-verified)."""
+    return sorted(iso for m in mfa_methods(methods) if (iso := clean_iso(m.get("createdDateTime"))))
+
+
+def build_inventory_facts(methods: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Per-inventory MFA facts shared by both enrichers (same names, same
+    semantics — see module docstring)."""
+    props: Dict[str, Any] = {}
+    mfa = mfa_methods(methods)
+
+    types = sorted({method_short_name(m) for m in mfa})
+    if types:
+        props["mfa_method_types"] = ",".join(types)
+    props["mfa_method_count"] = len(mfa)
+
+    created = created_datetimes(methods)
+    if created:
+        props["mfa_newest_registration"] = created[-1]
+        props["mfa_oldest_registration"] = created[0]
+
+    fido = [m for m in mfa if method_short_name(m) == "fido2"]
+    if fido:
+        props["mfa_fido2_count"] = len(fido)
+        fido_created = [
+            (parsed, iso)
+            for m in fido
+            if (iso := clean_iso(m.get("createdDateTime"))) and (parsed := parse_iso(iso))
+        ]
+        if fido_created:
+            props["mfa_fido2_newest_created"] = max(fido_created)[1]
+        passkeys = sorted({str(m["passkeyType"]) for m in fido if m.get("passkeyType")})
+        if passkeys:
+            props["mfa_passkey_types"] = ",".join(passkeys)
+
+    # PRIVACY: never phoneNumber / emailAddress / password fields —
+    # only the non-identifying attributes plus the owner-mandated
+    # country-code view (foreign code on a domestic account = SIM signal).
+    phone_types = sorted({str(m["phoneType"]) for m in methods if m.get("phoneType")})
+    if phone_types:
+        props["mfa_phone_types"] = ",".join(phone_types)
+    sms_states = sorted({str(m["smsSignInState"]) for m in methods if m.get("smsSignInState")})
+    if sms_states:
+        props["mfa_sms_signin_state"] = ",".join(sms_states)
+    codes, masked = set(), set()
+    for m in methods:
+        raw = str(m.get("phoneNumber") or "").strip()
+        if not raw:
+            continue
+        try:
+            parsed = phonenumbers.parse(raw, None)  # E.164 as registered
+        except phonenumbers.NumberParseException:
+            continue  # not parseable -> no country-code claim
+        codes.add(f"+{parsed.country_code}")
+        national = str(parsed.national_number)
+        if national:
+            masked.add(f"+{parsed.country_code} {national[0]}{'*' * (len(national) - 1)}")
+    if codes:
+        props["mfa_phone_country_codes"] = ",".join(sorted(codes))
+    if masked:
+        props["mfa_phone_masked"] = ",".join(sorted(masked))
+
+    # Authenticator devices: displayName + deviceTag ONLY (owner-approved,
+    # no PII beyond the device label).
+    devices = []
+    for m in mfa:
+        if method_short_name(m) != "microsoftAuthenticator":
+            continue
+        name = str(m.get("displayName") or "").strip()
+        tag = str(m.get("deviceTag") or "").strip()
+        if name and tag:
+            devices.append(f"{name} ({tag})")
+        elif name or tag:
+            devices.append(name or tag)
+    if devices:
+        props["mfa_authenticator_devices"] = ",".join(sorted(devices))
+    return props
+
+
+def registered_in_window_value(
+    created: List[str], mfa_count: int, window_start: Optional[datetime], days: int
+) -> str:
+    """mfa_registered_in_window: comma ISO list of in-window method
+    registrations (the createdDateTime view), or an explicit validated
+    negative — qualified when coverage is partial (some MFA methods lack
+    createdDateTime, e.g. phone/email-only accounts)."""
+    in_window = [
+        iso
+        for iso in created
+        if window_start is not None
+        and (parsed := parse_iso(iso)) is not None
+        and parsed >= window_start
+    ]
+    if in_window:
+        return ",".join(in_window)
+    negative = f"none in window {days}d"
+    if len(created) < mfa_count:
+        negative += " (only methods reporting createdDateTime)"
+    return negative

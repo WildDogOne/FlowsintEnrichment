@@ -63,9 +63,16 @@ permissions with admin consent):
       validated negative — qualified with "(only methods reporting
       createdDateTime)" when some MFA methods lack that field) — THIS is the
       attacker-registered-MFA signal;
-      mfa_phone_types, mfa_sms_signin_state.
-      PRIVACY: phone numbers, email addresses and the password method's
-      fields are NEVER stored — only phoneType/smsSignInState.
+      mfa_phone_types, mfa_sms_signin_state, mfa_phone_country_codes,
+      mfa_phone_masked, mfa_oldest_registration, mfa_fido2_count,
+      mfa_fido2_newest_created, mfa_passkey_types,
+      mfa_authenticator_devices (displayName+deviceTag only).
+      PRIVACY (owner rule 12.12 refined): full phone numbers, email
+      addresses and the password method's fields are NEVER stored — but
+      country/region codes stay visible (foreign code on a domestic account
+      = SIM signal): mfa_phone_country_codes ("+41,+49"), mfa_phone_masked
+      ("+49 1**********"), plus phoneType/smsSignInState. Inventory parsing
+      is shared with username_to_mfa_methods via custom/entra/mfa_facts.
 
 3. GET /v1.0/auditLogs/directoryAudits?$filter=activityDateTime gt <ISO> and
      activityDateTime lt <ISO> and targetResources/any(t:t/id eq '<guid>')
@@ -131,6 +138,15 @@ from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_types.username import Username
 
 from ..entra.client import EntraError, MsEntraClient
+from ..entra.mfa_facts import (
+    build_inventory_facts,
+    clean_iso,
+    created_datetimes,
+    mfa_methods,
+    parse_iso,
+    registered_in_window_value,
+)
+from ..entra.normalize import upn_lookup
 from ..entra.params import entra_params
 from ..entra.vault import resolve_entra_creds
 from ..xdr.vault import missing_vault_keys, missing_vault_keys_message
@@ -157,43 +173,6 @@ ADMIN_RESET = "Reset password (by admin)"
 SSPR_RESET = "Reset password (self-service)"
 SSPR_PROGRESS = "Self-service password reset flow activity progress"
 SESSION_REVOCATION = "Update StsRefreshTokenValidFrom Timestamp"
-
-# signInActivity "never signed in" sentinel (also the pwdLastSet=0 analogue).
-_NEVER_YEAR_LIMIT = 1901
-
-
-def _parse_iso(value: Any) -> Optional[datetime]:
-    """Parse a Graph ISO-8601 timestamp ('Z' tolerated); None when absent,
-    unparseable, or the 1900 'never' sentinel."""
-    text = str(value or "").strip()
-    if not text:
-        return None
-    try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.year < _NEVER_YEAR_LIMIT:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed
-
-
-def _clean_iso(value: Any) -> Optional[str]:
-    parsed = _parse_iso(value)
-    return value if parsed else None
-
-
-def _method_short_name(method: Dict[str, Any]) -> str:
-    """#microsoft.graph.fido2AuthenticationMethod -> fido2 (camelCase kept)."""
-    raw = str(method.get("@odata.type", "")).rsplit(".", 1)[-1]
-    if raw.endswith("AuthenticationMethod"):
-        raw = raw[: -len("AuthenticationMethod")]
-    return raw[:1].lower() + raw[1:]
-
-
-def _is_password_method(method: Dict[str, Any]) -> bool:
-    return str(method.get("@odata.type", "")).endswith("passwordAuthenticationMethod")
 
 
 @flowsint_enricher
@@ -442,26 +421,9 @@ class UsernameToResetEvidenceEnricher(Enricher):
 
     @staticmethod
     def _upn_lookup(value: str) -> Optional[str]:
-        """Normalize an unvalidated Username.value to a Graph user key.
-
-        user@domain passes through (Graph lookup is case-insensitive);
-        fqdn.example\\user becomes user@fqdn.example; bare DOMAIN\\user
-        (NetBIOS domain) or a bare name cannot be mapped — returns None.
-        """
-        text = str(value or "").strip()
-        if not text:
-            return None
-        if "\\" in text:
-            domain, _, user = text.rpartition("\\")
-            domain, user = domain.strip(), user.strip()
-            if not user:
-                return None
-            if "." in domain:  # FQDN-style domain — plausible UPN suffix
-                return f"{user}@{domain}"
-            return None
-        if "@" in text:
-            return text
-        return None
+        """Shared normalization (custom/entra/normalize) — both Entra
+        Username enrichers resolve input the same way."""
+        return upn_lookup(value)
 
     # -- fact derivation -------------------------------------------------------
 
@@ -492,7 +454,7 @@ class UsernameToResetEvidenceEnricher(Enricher):
         policies = str(user.get("passwordPolicies") or "").strip()
         if policies:
             props["entra_password_policies"] = policies
-        sync_iso = _clean_iso(user.get("onPremisesLastSyncDateTime"))
+        sync_iso = clean_iso(user.get("onPremisesLastSyncDateTime"))
         if sync_iso:
             props["entra_onpremises_last_sync"] = sync_iso
         profile = user.get("passwordProfile") or {}  # null for PHS-synced users
@@ -508,7 +470,7 @@ class UsernameToResetEvidenceEnricher(Enricher):
             ("lastSignInDateTime", "entra_last_sign_in"),
             ("lastSuccessfulSignInDateTime", "entra_last_successful_sign_in"),
         ):
-            iso = _clean_iso(activity.get(graph_key))
+            iso = clean_iso(activity.get(graph_key))
             if iso:
                 props[prop] = iso
         return props
@@ -517,48 +479,13 @@ class UsernameToResetEvidenceEnricher(Enricher):
     def _mfa_facts(
         methods: List[Dict[str, Any]], window_start: Optional[datetime], days: int
     ) -> Dict[str, Any]:
-        props: Dict[str, Any] = {}
-        mfa = [m for m in methods if not _is_password_method(m)]
-        types = sorted({_method_short_name(m) for m in mfa})
-        if types:
-            props["mfa_method_types"] = ",".join(types)
-        props["mfa_method_count"] = len(mfa)
-        # phone/email methods carry no createdDateTime — window facts only
-        # cover what reports one, and the negative says so when coverage is
-        # partial (an in-window phone registration would stay invisible).
-        created = sorted(
-            iso
-            for m in mfa
-            if (iso := _clean_iso(m.get("createdDateTime")))
+        """Inventory facts from the shared builder (custom/entra/mfa_facts —
+        single source of truth with username_to_mfa_methods) plus this
+        enricher's createdDateTime window view."""
+        props = build_inventory_facts(methods)
+        props["mfa_registered_in_window"] = registered_in_window_value(
+            created_datetimes(methods), len(mfa_methods(methods)), window_start, days
         )
-        if created:
-            props["mfa_newest_registration"] = created[-1]
-        in_window = [
-            iso
-            for iso in created
-            if window_start is not None
-            and (parsed := _parse_iso(iso)) is not None
-            and parsed >= window_start
-        ]
-        if in_window:
-            props["mfa_registered_in_window"] = ",".join(in_window)
-        else:
-            negative = f"none in window {days}d"
-            if len(created) < len(mfa):
-                negative += " (only methods reporting createdDateTime)"
-            props["mfa_registered_in_window"] = negative
-        # PRIVACY: never phoneNumber / emailAddress / password fields —
-        # only the non-identifying attributes.
-        phone_types = sorted({
-            str(m["phoneType"]) for m in methods if m.get("phoneType")
-        })
-        if phone_types:
-            props["mfa_phone_types"] = ",".join(phone_types)
-        sms_states = sorted({
-            str(m["smsSignInState"]) for m in methods if m.get("smsSignInState")
-        })
-        if sms_states:
-            props["mfa_sms_signin_state"] = ",".join(sms_states)
         return props
 
     @staticmethod
@@ -572,8 +499,8 @@ class UsernameToResetEvidenceEnricher(Enricher):
                     continue
                 if success_only and str(row.get("result")) != "success":
                     continue
-                parsed = _parse_iso(row.get("activityDateTime"))
-                if parsed and (best_iso is None or parsed > _parse_iso(best_iso)):
+                parsed = parse_iso(row.get("activityDateTime"))
+                if parsed and (best_iso is None or parsed > parse_iso(best_iso)):
                     best_iso, best_row = str(row.get("activityDateTime")), row
             return best_iso, best_row
 
@@ -607,7 +534,7 @@ class UsernameToResetEvidenceEnricher(Enricher):
         if admin_iso and sspr_iso:
             # both channels found — ranking them stands regardless of paging
             props["reset_method"] = (
-                "admin" if _parse_iso(admin_iso) >= _parse_iso(sspr_iso) else "sspr"
+                "admin" if parse_iso(admin_iso) >= parse_iso(sspr_iso) else "sspr"
             )
         elif complete:
             # one channel found, or none: the statement is only safe when the

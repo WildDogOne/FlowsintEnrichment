@@ -419,6 +419,9 @@ async def test_mfa_facts_and_privacy(monkeypatch):
     assert props["mfa_registered_in_window"] == f"{CREATED_IN_WINDOW},{CREATED_RECENT}"
     assert props["mfa_phone_types"] == "mobile"
     assert props["mfa_sms_signin_state"] == "disabled"
+    # owner rule: country code visible, full number never
+    assert props["mfa_phone_country_codes"] == "+49"
+    assert props["mfa_phone_masked"] == "+49 1*********"
     # PRIVACY: no phone numbers, email addresses, or password fields anywhere
     blob = repr(props)
     for leak in ("+491705550100", "attacker@drop.example", "secret-never-stored"):
