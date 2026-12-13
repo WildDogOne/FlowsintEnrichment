@@ -400,7 +400,17 @@ shapes re-probed app-only against the tenant before shipping):
   (the method fan-out and its log lines were being duplicated per duplicate).
   Documented caveat: method `nodeProperties` are MERGE-additive, so an attribute
   Entra stops returning for the same method id keeps its last observed value.
-  305 tests total (33 new).
+- **Icon casing bug found while giving `MfaMethod` its `ScanFace` icon:** the
+  UI resolves `nodeIcon` against **lucide-react export names** (`nodeIcon in
+  LucideIcons` in hooks/use-icon.tsx, `lucideIcons[name]` in the graph image
+  cache), so the kebab-case slugs used until now (`shield-check` on method
+  nodes, `bug`/`globe`/... in the picker patch) were never lucide keys and
+  silently degraded to the FileQuestion/fallback-circle icon. All node-icon
+  strings are now PascalCase lucide exports (`MFA_NODE_ICON = "ScanFace"`,
+  `Bug`, `Globe`, `Box`, `Siren`, `Folder`); the enricher's own `icon()` stays
+  a Flowsint TYPE key (`credential` -> Key glyph) because enricher icons go
+  through the UI's TYPE_TO_ICON map instead. A test pins the contract.
+  306 tests total (34 new).
 
 ## Planned
 

@@ -12,7 +12,7 @@ rebuild on every upstream bump — never fork upstream.
 
 ```bash
 make dev-setup   # venv + upstream 1.2.14 packages editable (cloned to .upstream/)
-make test        # 305 tests, fully offline (client + graph service mocked)
+make test        # 306 tests, fully offline (client + graph service mocked)
 make image IMAGE=<your-registry>/flowsint-api:1.2.14-custom.1
 ```
 

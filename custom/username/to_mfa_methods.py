@@ -215,7 +215,12 @@ class UsernameToMfaMethodsEnricher(Enricher):
 
     @classmethod
     def icon(cls) -> Optional[str]:
-        return "shield-check"
+        # Enricher icons are resolved through the UI's TYPE_TO_ICON map
+        # (useIcon(iconType) with no nodeIcon), so the value must be a Flowsint
+        # TYPE key, not a lucide name: "credential" renders the Key glyph.
+        # (The METHOD NODES carry the ScanFace nodeIcon instead — that one is a
+        # lucide export name; see custom/entra/mfa_method_type.py.)
+        return "credential"
 
     @classmethod
     def get_params_schema(cls) -> List[Dict[str, Any]]:

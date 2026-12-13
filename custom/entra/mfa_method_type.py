@@ -72,6 +72,14 @@ REGISTRATION_COLORS = {
     "grey": "#868e96",     # Graph reports no createdDateTime
 }
 
+# Node icon. The UI resolves nodeIcon against lucide-react's EXPORT names
+# (flowsint-app: `nodeIcon in LucideIcons` in hooks/use-icon.tsx, and
+# lucideIcons[iconName] in graph/utils/image-cache.tsx), so it must be
+# PascalCase — a kebab-case lucide slug like "scan-face" is not a key there and
+# silently degrades to the fallback circle / FileQuestion. "ScanFace" is
+# exported by the lucide-react 0.511.0 that flowsint-app pins.
+MFA_NODE_ICON = "ScanFace"
+
 # Graph field -> MfaMethod field for the non-identifying method attributes.
 # Anything not listed here is deliberately not stored (PII: phoneNumber,
 # emailAddress, secretKey, password — see the module docstring).
@@ -194,7 +202,7 @@ def create_mfa_method_node(
             # derived, never typed: the class name IS the nodeType contract
             nodeType=MfaMethod.__name__.lower(),
             nodeColor=color,
-            nodeIcon="shield-check",
+            nodeIcon=MFA_NODE_ICON,
             nodeShape="circle",
             nodeMetadata=NodeMetadata(),
             nodeProperties=method,

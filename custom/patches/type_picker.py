@@ -25,18 +25,23 @@ from flowsint_core.core.services.type_registry_service import TypeRegistryServic
 
 from ..application.application_type import Application
 from ..cve.cve_type import Cve
-from ..entra.mfa_method_type import MfaMethod
+from ..entra.mfa_method_type import MFA_NODE_ICON, MfaMethod
 from ..useragent.useragent_type import UserAgent
 from ..xdr.case_types import Alert, Case
 
 # (model, label_key, icon) for each code-defined type to surface in the picker.
+# The icon string is handed to the UI as nodeIcon (add-item-dialog.tsx /
+# draggable-item.tsx call useIcon(icon, { nodeIcon: icon })), and use-icon.tsx
+# only accepts it when it is a lucide-react EXPORT name — PascalCase. The
+# kebab-case slugs that were here first ("bug", "globe", …) are not lucide keys,
+# so the picker silently showed the FileQuestion fallback instead.
 CODE_DEFINED_TYPES = [
-    (Cve, "cve_id", "bug"),
-    (UserAgent, "user_agent", "globe"),
-    (Application, "application", "box"),
-    (MfaMethod, "method_type", "shield-check"),
-    (Alert, "alert_id", "siren"),
-    (Case, "incident_id", "folder"),
+    (Cve, "cve_id", "Bug"),
+    (UserAgent, "user_agent", "Globe"),
+    (Application, "application", "Box"),
+    (MfaMethod, "method_type", MFA_NODE_ICON),
+    (Alert, "alert_id", "Siren"),
+    (Case, "incident_id", "Folder"),
 ]
 
 

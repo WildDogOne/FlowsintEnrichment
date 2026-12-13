@@ -11,6 +11,7 @@ from flowsint_enrichers.custom.entra.mfa_facts import mask_phone_number
 from flowsint_enrichers.custom.entra.mfa_method_type import (
     DEFAULT_ORANGE_DAYS,
     DEFAULT_RED_DAYS,
+    MFA_NODE_ICON,
     MfaMethod,
     REGISTRATION_COLORS,
     UNKNOWN_REGISTRATION,
@@ -144,6 +145,16 @@ def test_inventory_and_node_paths_mask_identically():
     facts = build_inventory_facts(methods)
     assert record.phone_masked == facts["mfa_phone_masked"]
     assert record.phone_country_code == facts["mfa_phone_country_codes"]
+
+
+def test_node_icon_is_a_lucide_export_name_not_a_kebab_slug():
+    """UI contract: nodeIcon is resolved with `nodeIcon in LucideIcons`
+    (hooks/use-icon.tsx) and `lucideIcons[iconName]` (graph image-cache), i.e.
+    against lucide-react's EXPORT names. The slug "scan-face" is not one, and
+    an unknown name silently degrades to the FileQuestion fallback instead of
+    erroring — so the casing is load-bearing, not cosmetic."""
+    assert MFA_NODE_ICON == "ScanFace"  # exported by the app's pinned lucide-react
+    assert MFA_NODE_ICON.isidentifier() and "-" not in MFA_NODE_ICON
 
 
 # ---------------------------------------------------------------------------
@@ -317,7 +328,7 @@ def test_node_survives_the_neo4j_serialize_deserialize_round_trip():
     assert restored.nodeType == "mfamethod"
     assert restored.nodeLabel == "fido2 · YubiKey (f1)"
     assert restored.nodeColor == REGISTRATION_COLORS["red"]
-    assert restored.nodeIcon == "shield-check"
+    assert restored.nodeIcon == MFA_NODE_ICON
     assert restored.nodeProperties.entra_method_id == "f1"
     assert restored.nodeProperties.age_days == 3
     assert restored.nodeProperties.passkey_type == "webauthn"
