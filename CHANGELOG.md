@@ -422,7 +422,23 @@ shapes re-probed app-only against the tenant before shipping):
   glyph), `breach` (all five `to_xdr_case` — no Case key, ShieldAlert glyph).
   A registry-wide test asserts every custom enricher's icon is a
   `TYPE_TO_ICON` key (key set copied from the pinned upstream store).
-  307 tests total (35 new).
+ - **Placed (picker) nodes of code-defined types now get their icon stamped
+   server-side** (`custom/patches/node_icons.py`). Root cause of the default
+   icon on freshly placed nodes: the add-node dialog stores `nodeIcon: null`
+   for EVERY node — the picker's icon is preview-only — and the renderer's
+   fallback `TYPE_TO_ICON[nodeType]` only knows upstream's hardcoded type list,
+   so `mfamethod`/`cve`/`alert`/`case`/... rendered the FileQuestion default
+   (the per-type icon setting can't help: it lists the same hardcoded types).
+   The patch fills a null `nodeIcon` in `SketchService.add_node` from the SAME
+   `CODE_DEFINED_TYPES` table the picker advertises, so picker preview and
+   placed node agree; built-ins and explicitly-set icons are untouched, and
+   enricher writes never pass through this path. Covers every UI placement
+   path (add dialog, paste, quick-add — all go through `add_node`). Known
+   caveat: the app's optimistic `replaceNode` only copies id + nodeProperties
+   from the API response, so a freshly placed node keeps the default icon
+   until the graph reloads (page refresh / sketch switch) — persistence is
+   fixed, the same-session live view needs an upstream frontend change.
+   311 tests total (39 new).
 
 ## Planned
 
