@@ -12,7 +12,7 @@ rebuild on every upstream bump — never fork upstream.
 
 ```bash
 make dev-setup   # venv + upstream 1.2.14 packages editable (cloned to .upstream/)
-make test        # 272 tests, fully offline (client + graph service mocked)
+make test        # 305 tests, fully offline (client + graph service mocked)
 make image IMAGE=<your-registry>/flowsint-api:1.2.14-custom.1
 ```
 
@@ -45,7 +45,7 @@ make image IMAGE=<your-registry>/flowsint-api:1.2.14-custom.1
 | `username_to_signins` | `Username` (UPN/AccountName) | `Ip`/`Application`/`UserAgent` nodes + `ROAMED_FROM`/`SIGNED_IN_VIA`/`TRIED_LOGON`/`USES_UA` | two aggregated queries per account (`IdentityLogonEvents` by IP×app×success/fail + `CloudAppEvents` by User-Agent) — the Token-Replay graph in one click; enricher never writes `ATTACKED` (attribution is a human call) |
 | `*_to_xdr_case` (5: `ip_`, `file_`, `domain_`, `website_`, `username_`) | `Ip` / `File` / `Domain` / `Website` / `Username` | `Alert` + `Case` nodes via `DETECTED_IN` / `PART_OF_CASE`, severity color-coded; alerts carry title/severity/MITRE/threat family | ONE `alerts_v2` window per scan (newest-first `$skip` paging), per-type evidence matchers in Python (hash-first for files, subdomain rule for domains, bare-name guard for accounts) |
 | `username_to_reset_evidence` | `Username` (UPN or `fqdn\user`; bare `DOMAIN\user` reported unresolvable) | the SAME username node: Entra facts as properties — force-change flag, last admin/SSPR password reset + initiator, session revocations, `reset_method`, MFA inventory incl. phone country codes; explicit validated negatives | three Entra Graph calls per account (user by UPN, `signInActivity` by object Guid — UPN key 400s, `directoryAudits` target-guid filtered); facts as node PROPERTIES only, never colors/judgement |
-| `username_to_mfa_methods` | `Username` (UPN or `fqdn\user`) | the SAME username node: MFA inventory (method types, fido2/passkey, masked phones + country codes, authenticator devices) + registration/unregistration lifecycle events with initiator IPs | methods endpoint + lifecycle pre-filtered `directoryAudits` per account; inventory parsing shared with `username_to_reset_evidence` (`custom/entra/mfa_facts.py`) so overlapping props never drift |
+| `username_to_mfa_methods` | `Username` (UPN or `fqdn\user`) | one `MfaMethod` node per registered method + `HAS_MFA`, **color-coded by registration age** (red ≤7 d, orange ≤14 d, green older, grey = no date reported), each carrying its own `registered_at`/`age_days`/`last_used_at`; plus the aggregate MFA inventory and registration/unregistration lifecycle events with initiator IPs on the account node | methods endpoint + lifecycle pre-filtered `directoryAudits` per account; inventory parsing shared with `username_to_reset_evidence` (`custom/entra/mfa_facts.py`) so overlapping props never drift; `red_days`/`orange_days` are launch params |
 
 ### Params & traps
 
@@ -70,10 +70,22 @@ Traps that bite graph users (details in the cited docstrings):
 - **Alert node labels are `"title (alert_id)"`** — Neo4j identity is the nodeLabel
   and Defender titles repeat across a tenant, so the id must be in the label
   (`custom/xdr/case_types.py`).
+- **MFA method node labels are `"type · detail (entra method id)"`** — same
+  sketch-wide-identity trap: two accounts each having an authenticator called
+  "iPhone" would otherwise collapse into ONE node, and a re-registered method
+  would overwrite the old registration's facts. Method ids are stable per
+  registration; a method removed in Entra leaves its node in the graph (the
+  lifecycle properties tell that story). Method `nodeProperties` are
+  MERGE-additive: an attribute Entra stops returning keeps its last observed
+  value — only the color is recomputed every run
+  (`custom/entra/mfa_method_type.py`).
 - `cve`, `application`, `useragent`, `alert`, `case` are **code-defined entity types**
   shadowing old UI/DB custom types: deploy the image with the code registration
   **before** archiving the DB rows, picker/context-menu patches bridge the window —
   full rollout playbook in `custom/cve/cve_type.py` (the other type modules cite it).
+  `mfamethod` is code-defined too, but never had a DB row: there the rule is
+  **deploy the image before running `username_to_mfa_methods`**, or the first
+  method node makes that sketch unrenderable ("Unknown type: mfamethod").
 
 ## Vault keys
 
@@ -98,7 +110,8 @@ custom/                    # COPY'd into flowsint_enrichers/custom/ inside the i
 ├── xdr/                   # MsXdrClient (token + hunting + alerts paging), vault convention,
 │                          # case_types.py (Alert/Case types), case_base.py (shared *_to_xdr_case base)
 ├── entra/                 # MsEntraClient (Graph GET + paging + encode_path), vault convention,
-│                          # mfa_facts.py (shared MFA inventory builder), normalize.py (UPN input)
+│                          # mfa_facts.py (shared MFA inventory builder), mfa_method_type.py
+│                          # (MfaMethod entity type + age colors), normalize.py (UPN input)
 ├── cve/                   # Cve type class (code-defined entity type) + cve_to_devices
 ├── device/                # inverse enrichers: device_to_users, device_to_cve
 ├── application/ useragent/# Application / UserAgent type classes (code-defined, shadow old DB types)

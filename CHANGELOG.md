@@ -352,6 +352,56 @@ the data its enrichers already fetch, payload fields live-probed):
   incident title — stays id-only until an incidents-API enricher) audited
   and already complete. 226 tests total (1 new).
 
+Changed (the MFA enricher's output shape — owner correction 13.12, endpoint
+shapes re-probed app-only against the tenant before shipping):
+
+- **`username_to_mfa_methods` now puts the methods ON the graph, not only their
+  aggregate counts.** The first version stamped flat `mfa_*` properties on the
+  account node and stopped there; the point of the enricher is to see WHICH
+  methods an account has and WHEN each was added. It now writes one `MfaMethod`
+  node per non-password method plus a `Username -[HAS_MFA]-> MfaMethod` edge,
+  each node carrying `registered_at`, `age_days` (at scan time), `last_used_at`
+  and the non-PII method attributes (display name, device tag, phone type +
+  masked number + country code, passkey/attestation/model, key strength). The
+  aggregate properties stay unchanged — they are shared with
+  `username_to_reset_evidence` through `custom/entra/mfa_facts.py`.
+- **Age-based node colors (same palette as the CVE/Alert severities, now on an
+  Entra-sourced node type).** Red = registered within `red_days` (default 7),
+  orange = within `orange_days` (default 14), green = older, both launch params;
+  `red_days` is clamped to `orange_days` so a bad form entry can't make
+  everything red. The cuts are EXACT: bucketing runs on the real elapsed time,
+  so a 7.9-day-old method is not red even though its stored `age_days` property
+  reads 7 (that property is display-only, floored). Re-running re-ages a node
+  (last month's red is this month's green). Colors live on the METHOD nodes only
+  — the account node keeps facts as plain properties, as before.
+- **Grey is a first-class bucket**: live re-probe (13.12) confirmed
+  `createdDateTime` exists only for password, microsoftAuthenticator, fido2 and
+  windowsHelloForBusiness — phone, email and softwareOath report NO date. Those
+  nodes are grey with `registered_at = "not reported by Graph"`, so an unknown
+  age reads as "no statement", never as "old".
+- **`MfaMethod` is a code-defined entity type** (`custom/entra/mfa_method_type.py`,
+  nodeType `mfamethod`), listed in the picker by the existing patch. Its label is
+  `"type · detail (entra method id)"` because nodeLabel identity is SKETCH-wide:
+  a label of just `microsoftAuthenticator · iPhone` would merge two accounts'
+  identically-named devices into one node (same trap that forced
+  `"title (alert_id)"` for Alerts). Entra method ids are stable per registration.
+  **Rollout: deploy this image BEFORE running the enricher** — a `mfamethod`
+  node written by an old API/worker process would 500 the whole sketch.
+- Privacy rule extended to the new path: phone numbers, e-mail addresses, the
+  softwareOath `secretKey` and password fields never reach a node label or
+  property; `mask_phone_number()` in `custom/entra/mfa_facts.py` is now the
+  single implementation of the masked view for both writers, and the round trip
+  through the real `GraphSerializer` is a test (an un-deserializable node type
+  breaks the entire sketch).
+- Honesty around a partial inventory: the methods collection is paged to 100
+  entries, and a cut response is now flagged where the numbers live —
+  `mfa_inventory_truncated` on the account node plus the log line — instead of
+  an exact-looking `mfa_method_count`. Duplicate input accounts are written once
+  (the method fan-out and its log lines were being duplicated per duplicate).
+  Documented caveat: method `nodeProperties` are MERGE-additive, so an attribute
+  Entra stops returning for the same method id keeps its last observed value.
+  305 tests total (33 new).
+
 ## Planned
 
 - inverse identity enrichers now unlocked by the code-defined types

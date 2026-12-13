@@ -13,12 +13,23 @@ are NEVER returned here. The COUNTRY/REGION CODE however must stay viewable
 signal (attacker SIM): mfa_phone_country_codes lists the E.164 codes as
 registered (e.g. "+41,+49"), mfa_phone_masked shows code + first national
 digit only ("+49 1**********"). phoneType and smsSignInState stay as before.
+mask_phone_number() is the SINGLE implementation of that masked view — the
+per-method nodes (custom/entra/mfa_method_type.py) go through it too, so a
+full number cannot leak through one path and not the other.
 
-Endpoint facts (live-probed 12.12 app-only): /users/<key>/authentication/
+Endpoint facts (live-probed 12.12/13 app-only): /users/<key>/authentication/
 methods accepts BOTH UPN and object-Guid keys (no signInActivity-style key
 quirk), guest `#EXT#` UPNs work through custom/entra/client.encode_path.
-Methods of type phone/email carry NO createdDateTime — registration-window
-facts only cover methods that report one.
+Every method carries a stable `id` (the Entra registration id — used as the
+identity of the MfaMethod node, see custom/entra/mfa_method_type.py).
+Methods of type phone/email/softwareOath carry NO createdDateTime (re-probed
+13.12: createdDateTime exists for password, microsoftAuthenticator, fido2 and
+windowsHelloForBusiness only) — registration-window facts and the age-based
+node coloring only cover methods that report one.
+
+This module is the LOW layer of the MFA stack: it never imports the type
+module (custom/entra/mfa_method_type.py imports these helpers, not the other
+way round), so there is no import cycle between the parsing and the node model.
 """
 
 from datetime import datetime, timezone
@@ -68,6 +79,25 @@ def mfa_methods(methods: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return [m for m in methods if not is_password_method(m)]
 
 
+def mask_phone_number(raw: Any) -> tuple:
+    """(E.164 country code, masked number) for a registered phone method —
+    the ONLY phone view this repo ever writes (owner rule). Returns
+    ("", "") when the value is absent or unparseable, so callers never make
+    a country-code claim they cannot back up. The full number is never
+    returned, not even to the caller."""
+    text = str(raw or "").strip()
+    if not text:
+        return "", ""
+    try:
+        parsed = phonenumbers.parse(text, None)  # E.164 as registered
+    except phonenumbers.NumberParseException:
+        return "", ""  # not parseable -> no country-code claim
+    code = f"+{parsed.country_code}"
+    national = str(parsed.national_number)
+    masked = f"{code} {national[0]}{'*' * (len(national) - 1)}" if national else ""
+    return code, masked
+
+
 def created_datetimes(methods: List[Dict[str, Any]]) -> List[str]:
     """Sorted ISO createdDateTime values of the non-password methods that
     report one (phone/email methods do not — live-verified)."""
@@ -115,17 +145,11 @@ def build_inventory_facts(methods: List[Dict[str, Any]]) -> Dict[str, Any]:
         props["mfa_sms_signin_state"] = ",".join(sms_states)
     codes, masked = set(), set()
     for m in methods:
-        raw = str(m.get("phoneNumber") or "").strip()
-        if not raw:
-            continue
-        try:
-            parsed = phonenumbers.parse(raw, None)  # E.164 as registered
-        except phonenumbers.NumberParseException:
-            continue  # not parseable -> no country-code claim
-        codes.add(f"+{parsed.country_code}")
-        national = str(parsed.national_number)
-        if national:
-            masked.add(f"+{parsed.country_code} {national[0]}{'*' * (len(national) - 1)}")
+        code, mask = mask_phone_number(m.get("phoneNumber"))
+        if code:
+            codes.add(code)
+        if mask:
+            masked.add(mask)
     if codes:
         props["mfa_phone_country_codes"] = ",".join(sorted(codes))
     if masked:

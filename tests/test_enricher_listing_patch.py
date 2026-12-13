@@ -149,6 +149,7 @@ def test_cve_listed_exactly_once_while_db_row_exists():
     [
         ("useragent", "user_agent"),
         ("application", "application"),
+        ("mfamethod", "method_type"),
         ("alert", "alert_id"),
         ("case", "incident_id"),
     ],
@@ -158,7 +159,8 @@ def test_code_defined_identity_types_listed_once_before_and_after_migration(
 ):
     """Same picker protection as cve, for the UserAgent/Application DB-row
     migration: exactly one entry with the DB row present (duplicate guard)
-    and exactly one after it is archived."""
+    and exactly one after it is archived. Also covers types that never had a
+    DB row at all (mfamethod) — the patch is what makes them creatable."""
     def entries_of(types_list):
         return [
             child

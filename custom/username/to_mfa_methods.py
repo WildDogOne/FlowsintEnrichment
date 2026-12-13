@@ -1,4 +1,4 @@
-"""[Microsoft Entra ID] MFA method inventory + registration lifecycle on a Username node.
+"""[Microsoft Entra ID] MFA methods as graph nodes + inventory/lifecycle facts on the account.
 
 Lightweight sibling of username_to_reset_evidence: answers "what MFA does
 this account have, and did anyone REGISTER or UNREGISTER methods in the
@@ -7,15 +7,33 @@ window?" — the attacker-registered-own-MFA signal. The createdDateTime view
 the directoryAudits lifecycle rows written here show WHO registered it,
 WHEN and FROM WHICH IP (initiatedBy + ipAddress).
 
-Same hard design rules as the sibling (owner decisions): facts are node
-PROPERTIES only, never nodeColor, never freeform judgement; validated
-negatives are explicit values ("none in window Xd") and only ever from a
-fully drained audit window; the node is MERGE-upserted (created_at kept,
-properties merge). Inventory parsing is SHARED with username_to_reset_evidence
-via custom/entra/mfa_facts — overlapping property names
-(mfa_method_types, mfa_method_count, mfa_newest_registration,
-mfa_phone_types, mfa_sms_signin_state, ...) carry identical semantics, so
-re-running either enricher merges cleanly.
+Two output shapes, both derived from the SAME /authentication/methods response:
+
+* one `MfaMethod` node per non-password method + `Username -[HAS_MFA]-> MfaMethod`
+  (owner decision 13.12 — the point of the enricher is to SEE the methods, not
+  only their aggregate count). Each node carries its own registration date and
+  is COLOR-CODED by its age: red = added within `red_days` (default 7), orange
+  = within `orange_days` (default 14), green = older, grey = the method type
+  reports no createdDateTime at all (phone, email, softwareOath — live-probed
+  13.12; grey is "no age statement", never "old"). The cuts are EXACT elapsed
+  time, not the floored `age_days` property the node stores for display: a
+  7.9-day-old method is orange, not red. Colors live on the METHOD nodes only:
+  the Username node keeps facts as plain properties, never colors. Node
+  identity includes the Entra method id (labels are sketch-wide) and
+  nodeProperties are MERGE-additive — see custom/entra/mfa_method_type.py.
+* the aggregate `mfa_*` properties on the Username node, unchanged and SHARED
+  with username_to_reset_evidence via custom/entra/mfa_facts, so overlapping
+  property names (mfa_method_types, mfa_method_count, mfa_newest_registration,
+  mfa_phone_types, mfa_sms_signin_state, ...) carry identical semantics and
+  re-running either enricher merges cleanly. When the methods response was cut
+  at its paging cap this enricher additionally stamps
+  `mfa_inventory_truncated` — the counts on the node then say they are partial,
+  they do not rely on the analyst having read the log chat.
+
+Same hard design rules as the sibling (owner decisions): no freeform
+judgement anywhere; validated negatives are explicit values ("none in window
+Xd") and only ever from a fully drained audit window; the Username node is
+MERGE-upserted (created_at kept, properties merge).
 
 Endpoints (live-probed 12.12/13. app-only client-credentials via
 custom/entra/client.py):
@@ -37,6 +55,19 @@ custom/entra/client.py):
       codes stay visible (foreign code on a domestic account = SIM signal):
       mfa_phone_country_codes ("+41,+49"), mfa_phone_masked
       ("+49 1**********").
+   -> plus one MfaMethod node per non-password method (the password is not
+      MFA) and a `HAS_MFA` edge from the account. Per-node facts:
+      method_type, entra_method_id, registered_at, age_days (at scan time),
+      last_used_at, display_name/device_tag,
+      phone_type/phone_country_code/phone_masked/sms_signin_state,
+      passkey_type/attestation_level/authenticator_model, key_strength,
+      source. Re-probed 13.12: every method object carries a stable `id`;
+      createdDateTime exists ONLY for password, microsoftAuthenticator, fido2
+      and windowsHelloForBusiness — phone, email and softwareOath report none,
+      which is exactly the grey case. softwareOath's secretKey and the
+      password method's password are never read into the graph. The methods
+      collection is paged up to 100 entries; a cut response is reported as a
+      lower bound, never as the account's full inventory.
 
 3. GET /v1.0/auditLogs/directoryAudits?$filter=activityDateTime gt <ISO> and
      activityDateTime lt <ISO> and targetResources/any(t:t/id eq '<guid>')
@@ -93,6 +124,14 @@ from flowsint_types.username import Username
 
 from ..entra.client import EntraError, MsEntraClient
 from ..entra.mfa_facts import build_inventory_facts, parse_iso
+from ..entra.mfa_method_type import (
+    DEFAULT_ORANGE_DAYS,
+    DEFAULT_RED_DAYS,
+    build_method_records,
+    create_mfa_method_node,
+    elapsed_days,
+    registration_bucket,
+)
 from ..entra.normalize import upn_lookup
 from ..entra.params import entra_params
 from ..entra.vault import resolve_entra_creds
@@ -105,6 +144,8 @@ MAX_WINDOW_DAYS = 30
 MIN_REQUEST_INTERVAL_SECONDS = 1.0
 # Audit paging cap per account; hitting it disables validated negatives.
 MAX_AUDIT_ROWS = 1000
+# Edge from the account to each of its authentication methods.
+MFA_RELATION = "HAS_MFA"
 
 USER_SELECT_RESOLVE = "id,displayName"
 
@@ -126,10 +167,12 @@ RECOVERY_RESET_EVENT = "Reset user credentials for recovery"
 
 @flowsint_enricher
 class UsernameToMfaMethodsEnricher(Enricher):
-    """[Microsoft Entra ID] Stamp MFA method inventory and registration-lifecycle facts on the account node."""
+    """[Microsoft Entra ID] Graph an account's MFA methods (age-colored) + inventory/lifecycle facts."""
 
     InputType = Username
-    # No new nodes: the SAME Username node is re-emitted with fact properties.
+    # scan() returns the re-stamped Username nodes; the MfaMethod nodes and the
+    # HAS_MFA edges are written in postprocess() (they need the color-carrying
+    # GraphNode path, not the plain create_node one).
     OutputType = Username
 
     def __init__(
@@ -188,6 +231,26 @@ class UsernameToMfaMethodsEnricher(Enricher):
                         "directoryAudits API range limit)."
                     ),
                 },
+                {
+                    "name": "red_days",
+                    "type": "number",
+                    "required": False,
+                    "default": str(DEFAULT_RED_DAYS),
+                    "description": (
+                        "Method nodes colored RED when the method was registered within this "
+                        "many days (fresh registration = the signal to look at first)."
+                    ),
+                },
+                {
+                    "name": "orange_days",
+                    "type": "number",
+                    "required": False,
+                    "default": str(DEFAULT_ORANGE_DAYS),
+                    "description": (
+                        "Method nodes colored ORANGE within this many days, GREEN beyond it. "
+                        "red_days is clamped down to this value if it is larger."
+                    ),
+                },
             ]
         )
 
@@ -231,7 +294,8 @@ class UsernameToMfaMethodsEnricher(Enricher):
         calls = 0
         for username in users:
             state: Dict[str, Any] = {"resolution": "ok", "user": None, "user_error": None,
-                                     "methods": None, "audits": None, "audits_complete": True}
+                                     "methods": None, "methods_complete": True,
+                                     "audits": None, "audits_complete": True}
             self._state[username.value] = state
 
             upn = upn_lookup(username.value)
@@ -260,10 +324,11 @@ class UsernameToMfaMethodsEnricher(Enricher):
             try:
                 # Both key shapes work on this endpoint (live-probed); the
                 # Guid is used because endpoint 3 needs it anyway.
-                methods, _exhausted = client.graph_get_collection(
+                methods, methods_drained = client.graph_get_collection(
                     f"/users/{object_id}/authentication/methods", max_items=100
                 )
                 state["methods"] = methods
+                state["methods_complete"] = methods_drained
             except EntraError as e:
                 Logger.error(
                     self.sketch_id,
@@ -305,16 +370,25 @@ class UsernameToMfaMethodsEnricher(Enricher):
     def postprocess(
         self, results: List[OutputType], input_data: Optional[List[InputType]] = None  # noqa: F821
     ) -> List[OutputType]:
-        """Re-MERGE the Username nodes with the fact properties attached."""
+        """Re-MERGE the Username nodes with the fact properties attached, and
+        hang one color-coded MfaMethod node off each account."""
         state_map: Dict[str, Dict[str, Any]] = getattr(self, "_state", {})
         days = getattr(self, "_window_days", 30)
 
+        # Same value = same graph node, so write it once even if the input
+        # carried the account twice (scan() already dedupes the QUERIES; this
+        # is the WRITE side — otherwise the method logs/edges are duplicated).
+        seen: set = set()
         for username in input_data or []:
+            if username.value in seen:
+                continue
+            seen.add(username.value)
             state = state_map.get(username.value) or {"resolution": "failed"}
             props = self._facts(state)
             # Facts ride on the re-emitted node; the node itself is always
             # re-MERGEd so a FAILED run never loses it (properties untouched).
             self.create_node(self._stamped(username, props))
+            self._write_method_nodes(username, state)
             self._log_evidence(username, state, days)
 
         return results
@@ -347,6 +421,12 @@ class UsernameToMfaMethodsEnricher(Enricher):
         props: Dict[str, Any] = {}
         if state.get("methods") is not None:
             props.update(build_inventory_facts(state["methods"]))
+            if not state.get("methods_complete", True):
+                # the counts on this node are then a PARTIAL inventory: say so
+                # where the numbers live, not only in the log chat
+                props["mfa_inventory_truncated"] = (
+                    "authentication/methods cut at 100 entries — counts are lower bounds"
+                )
         if state.get("audits") is not None:
             props.update(
                 self._lifecycle_facts(state["audits"], state.get("audits_complete", True))
@@ -410,6 +490,69 @@ class UsernameToMfaMethodsEnricher(Enricher):
         return ip or None
 
     # -- writers / messages ------------------------------------------------------
+
+    def _write_method_nodes(self, username: Username, state: Dict[str, Any]) -> None:
+        """One MfaMethod node + HAS_MFA edge per non-password method.
+
+        A FAILED methods query contributes NOTHING (no nodes, no edges) — the
+        absence of a method is only a statement when the endpoint actually
+        answered. Methods that were REMOVED since an earlier run are never
+        deleted from the graph here: the directoryAudits lifecycle properties
+        carry that story, and silently deleting graph nodes the analyst put
+        context on is not this enricher's call."""
+        methods = state.get("methods")
+        if methods is None:
+            return
+        records = build_method_records(methods)
+        if not records:
+            self.log_graph_message(
+                f"No MFA methods on '{username.value}' — Entra reports no non-password "
+                "authentication method for that account."
+            )
+            return
+
+        red_days, orange_days = self._color_thresholds()
+        buckets: Dict[str, int] = {}
+        for record in records:
+            # nodeColor lives on the method node, never on the account node.
+            create_mfa_method_node(self.graph_service, record, red_days, orange_days)
+            self.create_relationship(username, record, MFA_RELATION)
+            bucket = registration_bucket(
+                elapsed_days(record.registered_at), red_days, orange_days
+            )
+            buckets[bucket] = buckets.get(bucket, 0) + 1
+            if bucket in ("red", "orange"):
+                # the case an analyst must not have to hunt for in the graph
+                self.log_graph_message(
+                    f"Recent MFA registration on '{username.value}': {record.nodeLabel} "
+                    f"— registered {record.age_days} d ago ({record.registered_at})."
+                )
+
+        parts = []
+        if buckets.get("red"):
+            parts.append(f"{buckets['red']} red (registered within {red_days} d)")
+        if buckets.get("orange"):
+            parts.append(f"{buckets['orange']} orange (within {orange_days} d)")
+        if buckets.get("green"):
+            parts.append(f"{buckets['green']} green (older than {orange_days} d)")
+        if buckets.get("grey"):
+            parts.append(f"{buckets['grey']} grey (method type reports no registration date)")
+        self.log_graph_message(
+            f"{len(records)} MFA method node(s) on '{username.value}': "
+            + ", ".join(parts)
+            + "."
+        )
+        if not state.get("methods_complete", True):
+            self.log_graph_message(
+                f"Entra authentication/methods response for '{username.value}' was cut at "
+                "100 entries — the method set above is a lower bound, not the full inventory."
+            )
+
+    def _color_thresholds(self):
+        """(red_days, orange_days) from the launch form, red never above orange."""
+        orange = self._bounded_int("orange_days", default=DEFAULT_ORANGE_DAYS, low=1, high=3650)
+        red = self._bounded_int("red_days", default=DEFAULT_RED_DAYS, low=1, high=3650)
+        return min(red, orange), orange
 
     @staticmethod
     def _stamped(username: Username, props: Dict[str, Any]) -> Username:

@@ -1,10 +1,12 @@
-"""username_to_mfa_methods — MFA inventory + registration-lifecycle facts.
+"""username_to_mfa_methods — MFA method nodes + inventory/lifecycle facts.
 
 Graph traffic is mocked (offline suite). Endpoint/filter shapes mirror what
 was live-probed app-only 12.12/13. (see custom/username/to_mfa_methods.py
 docstring): methods endpoint accepts UPN AND GUID keys; the server-side
 activityDisplayName or-filter is honored (negative control verified); this
-tenant emitted ZERO lifecycle rows in its visible 31-day history.
+tenant emitted ZERO lifecycle rows in its visible 31-day history. The
+per-method fixtures (windowsHelloForBusiness WITH / softwareOath WITHOUT
+createdDateTime, secretKey present) are the shapes re-probed on 13.12.
 """
 
 import copy
@@ -18,8 +20,13 @@ import flowsint_enrichers.custom.username.to_mfa_methods as mfa_module
 
 from flowsint_enrichers import ENRICHER_REGISTRY
 from flowsint_enrichers.custom.entra.client import EntraError
+from flowsint_enrichers.custom.entra.mfa_method_type import (
+    REGISTRATION_COLORS,
+    UNKNOWN_REGISTRATION,
+)
 from flowsint_enrichers.custom.username.to_mfa_methods import (
     MAX_AUDIT_ROWS,
+    MFA_RELATION,
     UsernameToMfaMethodsEnricher,
 )
 from flowsint_types.username import Username
@@ -32,6 +39,7 @@ def iso(days_ago: float) -> str:
 # fixed per session so fixture and assertion strings compare identically
 CREATED_RECENT = iso(2)
 CREATED_IN_WINDOW = iso(3)
+CREATED_OLDER = iso(20)
 CREATED_OLD = iso(400)
 REG_1 = iso(12)
 REG_2 = iso(3)
@@ -84,6 +92,23 @@ METHODS = [
         "attestationLevel": "attested",
         "createdDateTime": CREATED_IN_WINDOW,
         "passkeyType": "webauthn",
+        "model": "Feitian FIDO",
+    },
+    {
+        # live-probed 13.12 (real tenant shape): WhfB DOES report createdDateTime
+        "@odata.type": "#microsoft.graph.windowsHelloForBusinessAuthenticationMethod",
+        "id": "w1",
+        "displayName": "WHfB Surface",
+        "createdDateTime": CREATED_OLDER,
+        "keyStrength": "weak",
+    },
+    {
+        # live-probed 13.12: softwareOath reports NO createdDateTime, and its
+        # secretKey must never reach the graph
+        "@odata.type": "#microsoft.graph.softwareOathAuthenticationMethod",
+        "id": "o1",
+        "secretKey": "TOTPSECRETNEVERSTORED",
+        "lastUsedDateTime": iso(236),
     },
 ]
 
@@ -134,6 +159,7 @@ class FakeClient:
         methods=None,
         rows=None,
         rows_exhausted=True,
+        methods_exhausted=True,
         user_error=None,
         methods_error=None,
         audits_error=None,
@@ -142,6 +168,7 @@ class FakeClient:
         self.methods = METHODS if methods is None else methods
         self.rows = LIFECYCLE_ROWS if rows is None else rows
         self.rows_exhausted = rows_exhausted
+        self.methods_exhausted = methods_exhausted
         self.user_error = user_error
         self.methods_error = methods_error
         self.audits_error = audits_error
@@ -170,7 +197,7 @@ class FakeClient:
         if "authentication/methods" in path:
             if self.methods_error:
                 raise self.methods_error
-            return copy.deepcopy(self.methods), True
+            return copy.deepcopy(self.methods), self.methods_exhausted
         if "directoryAudits" in path:
             if self.audits_error:
                 raise self.audits_error
@@ -218,7 +245,14 @@ async def _run(monkeypatch, fake, users=None, **params):
         for c in graph.create_node_from_flowsint_type.call_args_list
     ]
     logged = [c.args[0] for c in graph.log_graph_message.call_args_list]
-    return created, logged
+    return created, logged, graph
+
+
+def _method_nodes(graph) -> list:
+    """GraphNode wrappers written through GraphService.create_node — the
+    color-carrying path (create_node_from_flowsint_type hardcodes
+    nodeColor=None), so the MfaMethod nodes are found here, not above."""
+    return [c.args[0] for c in graph.create_node.call_args_list]
 
 
 def _props(node) -> dict:
@@ -237,8 +271,11 @@ def test_metadata():
     assert UsernameToMfaMethodsEnricher.category() == "Username"
     assert UsernameToMfaMethodsEnricher.key() == "value"
     assert UsernameToMfaMethodsEnricher.input_schema()["type"] == "Username"
-    # facts land on the SAME node type — no new node types, no edges
+    # scan() returns the re-stamped account node; MfaMethod nodes/edges are
+    # written in postprocess() (they need the color-carrying GraphNode path)
     assert UsernameToMfaMethodsEnricher.output_schema()["type"] == "Username"
+    assert "red_days" in {p["name"] for p in UsernameToMfaMethodsEnricher.get_params_schema()}
+    assert "orange_days" in {p["name"] for p in UsernameToMfaMethodsEnricher.get_params_schema()}
 
 
 # ---------------------------------------------------------------------------
@@ -281,12 +318,14 @@ async def test_request_shapes(monkeypatch):
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_inventory_facts(monkeypatch):
-    created, _ = await _run(monkeypatch, FakeClient())
+    created, _, graph = await _run(monkeypatch, FakeClient())
     props = _props(created[0])
-    assert props["mfa_method_types"] == "email,fido2,microsoftAuthenticator,phone"
-    assert props["mfa_method_count"] == 5  # password excluded
+    assert props["mfa_method_types"] == (
+        "email,fido2,microsoftAuthenticator,phone,softwareOath,windowsHelloForBusiness"
+    )
+    assert props["mfa_method_count"] == 7  # password excluded
     assert props["mfa_newest_registration"] == CREATED_RECENT
-    assert props["mfa_oldest_registration"] == CREATED_IN_WINDOW
+    assert props["mfa_oldest_registration"] == CREATED_OLDER
     assert props["mfa_fido2_count"] == 1
     assert props["mfa_fido2_newest_created"] == CREATED_IN_WINDOW
     assert props["mfa_passkey_types"] == "webauthn"
@@ -300,7 +339,7 @@ async def test_inventory_facts(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_privacy_full_numbers_never_but_country_codes_always(monkeypatch):
-    created, _ = await _run(monkeypatch, FakeClient())
+    created, _, graph = await _run(monkeypatch, FakeClient())
     props = _props(created[0])
     blob = repr(props)
     for leak in ("+491705550100", "+12015550100", "attacker@drop.example", "secret-never-stored"):
@@ -310,12 +349,198 @@ async def test_privacy_full_numbers_never_but_country_codes_always(monkeypatch):
     assert "+49" in values and "+1" in values
 
 
+@pytest.mark.asyncio
+async def test_privacy_method_nodes_carry_no_numbers_addresses_or_secrets(monkeypatch):
+    """The node path is a SECOND writer of the same data — it must obey the
+    same owner rule, labels included."""
+    _, _, graph = await _run(monkeypatch, FakeClient())
+    blob = repr([(n.nodeLabel, n.nodeProperties.model_dump()) for n in _method_nodes(graph)])
+    for leak in (
+        "+491705550100",  # full phone numbers
+        "+12015550100",
+        "attacker@drop.example",  # email addresses
+        "secret-never-stored",  # password method
+        "TOTPSECRETNEVERSTORED",  # softwareOath secret
+    ):
+        assert leak not in blob
+    # the masked view + country code DO appear (the SIM signal)
+    phones = [n.nodeProperties for n in _method_nodes(graph) if n.nodeProperties.phone_masked]
+    assert {p.phone_masked for p in phones} == {"+49 1*********", "+1 2*********"}
+    assert {p.phone_country_code for p in phones} == {"+49", "+1"}
+
+
+# ---------------------------------------------------------------------------
+# MfaMethod nodes — one per non-password method, colored by registration age
+# ---------------------------------------------------------------------------
+def _by_type(graph) -> dict:
+    """Method nodes keyed by method_type (phone has two — see _method_nodes)."""
+    return {n.nodeProperties.method_type: n for n in _method_nodes(graph)}
+
+
+@pytest.mark.asyncio
+async def test_one_method_node_per_method_plus_has_mfa_edge(monkeypatch):
+    _, logged, graph = await _run(monkeypatch, FakeClient())
+    nodes = _method_nodes(graph)
+    assert len(nodes) == 7  # the password method is NOT an MFA method
+    assert {n.nodeType for n in nodes} == {"mfamethod"}
+    assert all(n.nodeLabel and n.nodeColor for n in nodes)
+
+    edges = graph.create_relationship.call_args_list
+    assert len(edges) == 7
+    assert {c.kwargs["rel_label"] for c in edges} == {"HAS_MFA"}
+    assert {c.kwargs["from_obj"].value for c in edges} == {"jsmith@corp.example"}
+    # every edge target is one of the nodes just written
+    assert {c.kwargs["to_obj"].nodeLabel for c in edges} == {n.nodeLabel for n in nodes}
+
+    summary = [m for m in logged if "MFA method node(s)" in m]
+    assert summary == [
+        "7 MFA method node(s) on 'jsmith@corp.example': 2 red (registered within 7 d), "
+        "1 green (older than 14 d), 4 grey (method type reports no registration date)."
+    ]
+
+
+@pytest.mark.asyncio
+async def test_method_node_labels_carry_detail_and_the_entra_method_id(monkeypatch):
+    """nodeLabel is the sketch-wide MERGE key — the Entra method id is what
+    keeps two accounts' identically-named devices apart (custom/entra/
+    mfa_method_type.py), and the detail part never contains PII."""
+    _, _, graph = await _run(monkeypatch, FakeClient())
+    assert sorted(n.nodeLabel for n in _method_nodes(graph)) == [
+        "email (e1)",
+        "fido2 · YubiKey 5 (f1)",
+        "microsoftAuthenticator · iPhone (ma1)",
+        "phone · mobile +49 1********* (ph1)",
+        "phone · office +1 2********* (ph2)",
+        "softwareOath (o1)",
+        "windowsHelloForBusiness · WHfB Surface (w1)",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_method_nodes_colored_by_registration_age(monkeypatch):
+    _, _, graph = await _run(monkeypatch, FakeClient())
+    by_type = _by_type(graph)
+    assert by_type["microsoftAuthenticator"].nodeColor == REGISTRATION_COLORS["red"]  # 2 d
+    assert by_type["fido2"].nodeColor == REGISTRATION_COLORS["red"]  # 3 d
+    assert by_type["windowsHelloForBusiness"].nodeColor == REGISTRATION_COLORS["green"]  # 20 d
+    assert by_type["microsoftAuthenticator"].nodeProperties.age_days == 2
+    assert by_type["fido2"].nodeProperties.registered_at == CREATED_IN_WINDOW
+    assert by_type["windowsHelloForBusiness"].nodeProperties.last_used_at is None
+
+    # phone/email/softwareOath report no createdDateTime (live-probed): grey,
+    # and the node SAYS so instead of looking merely old
+    no_date = [
+        n.nodeProperties
+        for n in _method_nodes(graph)
+        if n.nodeColor == REGISTRATION_COLORS["grey"]
+    ]
+    assert len(no_date) == 4
+    assert {p.registered_at for p in no_date} == {UNKNOWN_REGISTRATION}
+    assert all(p.age_days is None for p in no_date)
+    assert by_type["email"].nodeProperties.last_used_at is None
+    # both phone methods individually, not just the collapsed dict entry
+    phones = [n for n in _method_nodes(graph) if n.nodeProperties.method_type == "phone"]
+    assert len(phones) == 2
+    assert {n.nodeColor for n in phones} == {REGISTRATION_COLORS["grey"]}
+    assert {n.nodeProperties.entra_method_id for n in phones} == {"ph1", "ph2"}
+
+
+@pytest.mark.asyncio
+async def test_recent_registrations_are_called_out_in_the_log(monkeypatch):
+    _, logged, _ = await _run(monkeypatch, FakeClient())
+    recent = [m for m in logged if m.startswith("Recent MFA registration")]
+    assert len(recent) == 2  # the 2 d and 3 d methods
+    assert all("registered 2 d ago" in m or "registered 3 d ago" in m for m in recent)
+
+
+@pytest.mark.asyncio
+async def test_color_thresholds_are_launch_params(monkeypatch):
+    _, _, graph = await _run(monkeypatch, FakeClient(), red_days="1", orange_days="3")
+    by_type = _by_type(graph)
+    assert by_type["microsoftAuthenticator"].nodeColor == REGISTRATION_COLORS["orange"]
+    assert by_type["fido2"].nodeColor == REGISTRATION_COLORS["green"]
+
+    _, _, graph = await _run(monkeypatch, FakeClient(), orange_days="30")
+    assert _by_type(graph)["windowsHelloForBusiness"].nodeColor == REGISTRATION_COLORS["orange"]
+
+
+@pytest.mark.asyncio
+async def test_bucket_cuts_are_exact_not_floored(monkeypatch):
+    """A 3-day-old method is NOT 'within 2 days' even though its floored
+    age_days property reads 2 — the color must not overstate recency."""
+    _, _, graph = await _run(monkeypatch, FakeClient(), red_days="1", orange_days="2")
+    by_type = _by_type(graph)
+    assert by_type["microsoftAuthenticator"].nodeProperties.age_days == 2
+    assert by_type["microsoftAuthenticator"].nodeColor == REGISTRATION_COLORS["green"]
+
+
+@pytest.mark.asyncio
+async def test_red_days_is_never_larger_than_orange_days(monkeypatch):
+    """red_days=30 with orange_days=14 must not make everything red — the red
+    cut is clamped to the orange one."""
+    _, _, graph = await _run(monkeypatch, FakeClient(), red_days="30", orange_days="14")
+    assert _by_type(graph)["windowsHelloForBusiness"].nodeColor == REGISTRATION_COLORS["green"]
+
+
+@pytest.mark.asyncio
+async def test_junk_color_params_fall_back_to_the_defaults(monkeypatch):
+    _, _, graph = await _run(monkeypatch, FakeClient(), red_days="seven", orange_days="")
+    by_type = _by_type(graph)
+    assert by_type["microsoftAuthenticator"].nodeColor == REGISTRATION_COLORS["red"]
+    assert by_type["windowsHelloForBusiness"].nodeColor == REGISTRATION_COLORS["green"]
+
+
+@pytest.mark.asyncio
+async def test_failed_methods_query_writes_no_method_nodes(monkeypatch):
+    _, logged, graph = await _run(monkeypatch, FakeClient(methods_error=EntraError("boom")))
+    assert _method_nodes(graph) == []
+    assert graph.create_relationship.call_args_list == []
+    assert any("authentication/methods query FAILED" in m for m in logged)
+
+
+@pytest.mark.asyncio
+async def test_password_only_account_states_the_negative(monkeypatch):
+    password_only = [m for m in METHODS if "passwordAuthenticationMethod" in m["@odata.type"]]
+    _, logged, graph = await _run(monkeypatch, FakeClient(methods=password_only))
+    assert _method_nodes(graph) == []
+    assert graph.create_relationship.call_args_list == []
+    assert any("No MFA methods on 'jsmith@corp.example'" in m for m in logged)
+
+
+@pytest.mark.asyncio
+async def test_truncated_methods_response_is_flagged_as_a_lower_bound(monkeypatch):
+    """100-entry paging cap hit: the nodes written are still true, but the
+    inventory claim must say it is partial — in the log AND on the node."""
+    created, logged, graph = await _run(monkeypatch, FakeClient(methods_exhausted=False))
+    assert len(_method_nodes(graph)) == 7  # what came back is still written
+    assert any("lower bound" in m for m in logged)
+    assert "lower bounds" in _props(created[0])["mfa_inventory_truncated"]
+
+
+@pytest.mark.asyncio
+async def test_complete_methods_response_claimed_no_truncation(monkeypatch):
+    created, _, _ = await _run(monkeypatch, FakeClient())
+    assert "mfa_inventory_truncated" not in _props(created[0])
+
+
+@pytest.mark.asyncio
+async def test_duplicate_input_writes_the_node_and_its_methods_once(monkeypatch):
+    """Same value = same graph node: postprocess() must not write it (or its
+    method fan-out) twice."""
+    user = Username(value="jsmith@corp.example")
+    _, logged, graph = await _run(monkeypatch, FakeClient(), users=[user, user])
+    assert len(graph.create_node_from_flowsint_type.call_args_list) == 1
+    assert len(_method_nodes(graph)) == 7
+    assert len(graph.create_relationship.call_args_list) == 7
+    assert sum(1 for m in logged if "MFA method node(s)" in m) == 1
+
+
 # ---------------------------------------------------------------------------
 # Lifecycle facts — the attacker-registered-own-MFA signal
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_lifecycle_facts(monkeypatch):
-    created, _ = await _run(monkeypatch, FakeClient())
+    created, _, graph = await _run(monkeypatch, FakeClient())
     props = _props(created[0])
     assert props["mfa_registrations_in_window"] == 2  # ceremony start not counted
     assert props["mfa_unregistrations_in_window"] == 1
@@ -339,7 +564,7 @@ async def test_app_initiated_row_has_no_ip(monkeypatch):
             "initiatedBy": {"app": {"displayName": "Some Service"}},
         }
     ]
-    created, _ = await _run(monkeypatch, FakeClient(rows=rows + LIFECYCLE_ROWS[2:]))
+    created, _, graph = await _run(monkeypatch, FakeClient(rows=rows + LIFECYCLE_ROWS[2:]))
     props = _props(created[0])
     assert props["mfa_last_registration"] == REG_1
     assert "mfa_last_registration_ip" not in props
@@ -348,7 +573,7 @@ async def test_app_initiated_row_has_no_ip(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_validated_negatives_are_explicit(monkeypatch):
-    created, logged = await _run(monkeypatch, FakeClient(rows=[]))
+    created, logged, graph = await _run(monkeypatch, FakeClient(rows=[]))
     props = _props(created[0])
     assert props["mfa_registrations_in_window"] == "none in window 30d"
     assert props["mfa_unregistrations_in_window"] == "none in window 30d"
@@ -363,7 +588,7 @@ async def test_validated_negatives_are_explicit(monkeypatch):
 @pytest.mark.asyncio
 async def test_truncated_window_disables_negatives(monkeypatch):
     fake = FakeClient(rows=[LIFECYCLE_ROWS[0]], rows_exhausted=False)
-    created, logged = await _run(monkeypatch, fake)
+    created, logged, graph = await _run(monkeypatch, fake)
     props = _props(created[0])
     assert props["mfa_registrations_in_window"] == 1  # lower bound, still written
     assert "mfa_unregistrations_in_window" not in props  # no negative from cut window
@@ -374,7 +599,7 @@ async def test_truncated_window_disables_negatives(monkeypatch):
 @pytest.mark.asyncio
 async def test_failed_queries_write_no_facts_no_negatives(monkeypatch):
     fake = FakeClient(methods_error=EntraError("boom"), audits_error=EntraError("boom"))
-    created, logged = await _run(monkeypatch, fake)
+    created, logged, graph = await _run(monkeypatch, fake)
     props = _props(created[0])
     assert created[0].value == "jsmith@corp.example"  # node re-MERGEd regardless
     assert props == {}  # both endpoints failed -> nothing derived, no negatives
@@ -385,7 +610,7 @@ async def test_failed_queries_write_no_facts_no_negatives(monkeypatch):
 @pytest.mark.asyncio
 async def test_not_found_is_distinct_from_failed(monkeypatch):
     fake = FakeClient(user_body=None)  # 404
-    created, logged = await _run(monkeypatch, fake)
+    created, logged, graph = await _run(monkeypatch, fake)
     assert _props(created[0]) == {}
     assert any("not found in Entra ID" in m for m in logged)
     assert not any("FAILED" in m for m in logged)
@@ -430,11 +655,16 @@ async def test_missing_vault_keys_fail_before_any_http_call(monkeypatch):
 # Hard design rules + wiring
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_facts_are_properties_never_color(monkeypatch):
-    created, _ = await _run(monkeypatch, FakeClient())
+async def test_account_node_never_carries_a_color(monkeypatch):
+    """Colors live on the METHOD nodes only; the account node keeps its facts
+    as plain properties (owner rule)."""
+    created, _, graph = await _run(monkeypatch, FakeClient())
     node = created[0]
     assert "nodeColor" not in node.model_fields_set
     assert getattr(node, "nodeColor", None) is None
+    # ...while the method nodes it owns are colored (the color path is
+    # GraphService.create_node(GraphNode), never the plain create_node)
+    assert all(n.nodeColor for n in _method_nodes(graph))
 
 
 @pytest.mark.asyncio
@@ -482,5 +712,10 @@ async def test_execute_end_to_end(monkeypatch, throttle_sleeps):
         for c in graph.create_node_from_flowsint_type.call_args_list
     ]
     assert len(created) == 1  # the SAME Username node
-    assert graph.create_relationship.call_args_list == []  # no edges
+    # ...plus one colored MfaMethod node and one HAS_MFA edge per method
+    assert len(_method_nodes(graph)) == 7
+    assert {n.nodeType for n in _method_nodes(graph)} == {"mfamethod"}
+    assert {
+        c.kwargs["rel_label"] for c in graph.create_relationship.call_args_list
+    } == {MFA_RELATION}
     assert _props(created[0])["mfa_lifecycle_window_days"] == 14
