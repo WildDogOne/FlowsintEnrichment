@@ -12,8 +12,11 @@ The `create_country_node` launch toggle (default on) additionally MERGEs a
 code-defined `Country` node per DISTINCT observed CountryCode and a
 `GEOLOCATED_IN` edge from the IP (see custom/ip/country_type.py — the
 built-in `Location` type demands address+ZIP the telemetry can never fill).
-A country mix (VPN/roaming) is exactly what separate Country nodes model
-honestly, so unlike field stamping the node mode is NOT single-value gated.
+Country nodes display and merge on `"Name (CODE)"` (name + approximate
+centroid derived from an embedded canonical table — telemetry only carries
+the code). A country mix (VPN/roaming) is exactly what separate Country
+nodes model honestly, so unlike field stamping the node mode is NOT
+single-value gated.
 Stamping is evidence-gated and conservative:
 - a field is only written when the telemetry shows EXACTLY ONE distinct
   value for it (a country mix means "roaming", not a location — reported
@@ -48,7 +51,7 @@ from ..xdr.vault import (
     missing_vault_keys_message,
     resolve_xdr_creds,
 )
-from .country_type import Country
+from .country_type import Country, create_country_node
 
 # Defender advanced hunting retention.
 MAX_RETENTION_DAYS = 30
@@ -246,10 +249,12 @@ class IpToGeoEnricher(Enricher):
 
             # Country nodes: one per DISTINCT code — unlike field stamping this
             # is not single-value gated, a mix is exactly what separate nodes
-            # model honestly (edge MERGE dedups across IPs and runs).
+            # model honestly (edge MERGE dedups across IPs and runs). Nodes
+            # carry the MapPin icon and merge on the "Name (CODE)" label
+            # (custom/ip/country_type.py).
             country_part = None
             if self._country_nodes_enabled():
-                malformed = []
+                unknown = []
                 # normalize BEFORE dedup: telemetry "ch" and "CH" are one node
                 codes = sorted(
                     {
@@ -259,20 +264,20 @@ class IpToGeoEnricher(Enricher):
                 )
                 for code in codes:
                     country = Country(country_code=code)
-                    self.create_node(country)
+                    create_country_node(self.graph_service, country)
                     self.create_relationship(stamped, country, COUNTRY_RELATION)
-                    if not country.is_well_formed:
-                        malformed.append(code)
+                    if not country.is_known_code:
+                        unknown.append(code)
                 if codes:
                     plural = "s" if len(codes) > 1 else ""
                     country_part = (
                         f"created country node{plural} {', '.join(codes)} "
                         f"+ {COUNTRY_RELATION}"
                     )
-                if malformed:
+                if unknown:
                     # codes non-empty here, so country_part is always set
                     country_part = (
-                        f"{country_part}; non-alpha-2 code(s): {', '.join(malformed)}"
+                        f"{country_part}; unrecognized country code(s): {', '.join(unknown)}"
                     )
 
             added = [

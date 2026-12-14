@@ -60,7 +60,8 @@ def make_enricher(graph=None, **params):
 
 def _postprocess_with(ip, row, **params):
     """Run postprocess for one IP with a canned summary row; return the node
-    objects written, the graph messages logged, and the relationship calls."""
+    objects written (GraphNode wrappers unwrapped to their model), the graph
+    messages logged, and the relationship calls."""
     graph = MagicMock()
     enricher = make_enricher(graph=graph, **params)
     enricher._geo = {ip.address: row}
@@ -68,6 +69,12 @@ def _postprocess_with(ip, row, **params):
     created = [
         c.kwargs["node_obj"]
         for c in graph.create_node_from_flowsint_type.call_args_list
+    ]
+    # Country nodes ride the GraphNode wrapper path (icon/color), unwrap them
+    created += [
+        c.args[0].nodeProperties
+        for c in graph.create_node.call_args_list
+        if getattr(c.args[0], "nodeType", "") == "country"
     ]
     logged = [c.args[0] for c in graph.log_graph_message.call_args_list]
     rels = [
@@ -287,13 +294,96 @@ def test_country_node_and_edge_by_default():
     created, logged, rels = _postprocess_with(Ip(address="203.0.113.7"), SAMPLE_ROW)
     countries = _countries(created)
     assert [c.country_code for c in countries] == ["CH"]
-    assert countries[0].nodeLabel == "CH"  # the MERGE key
+    assert countries[0].name == "Switzerland"  # derived from the canonical table
+    # approximate centroid from the same table (country center, not an obs)
+    assert (countries[0].latitude, countries[0].longitude) == (46.818188, 8.227512)
+    assert countries[0].nodeLabel == "Switzerland (CH)"  # the MERGE key
     assert len(rels) == 1
     from_obj, to_obj, rel_label = rels[0]
     assert isinstance(from_obj, Ip) and from_obj.nodeLabel == "203.0.113.7"
     assert isinstance(to_obj, Country) and to_obj.country_code == "CH"
     assert rel_label == "GEOLOCATED_IN"
     assert any("created country node CH + GEOLOCATED_IN" in m for m in logged)
+
+
+def test_country_table_matches_generated_source():
+    """The table is GENERATED from the DSPL canonical CSV — pin its shape so a
+    hand edit or truncated paste is caught (regeneration procedure in the
+    country_type.py comment)."""
+    from flowsint_enrichers.custom.ip.country_type import COUNTRY_DATA
+
+    assert len(COUNTRY_DATA) == 245
+    assert COUNTRY_DATA["CH"] == ("Switzerland", 46.818188, 8.227512)
+    assert COUNTRY_DATA["UM"] == ("U.S. Minor Outlying Islands", None, None)
+
+
+def test_telemetry_alias_resolves_display_but_keeps_the_code():
+    """UK is not ISO: display data comes from the GB entry, but the node
+    records the code the telemetry actually said and stays distinct from GB."""
+    row = {"events": 7, "countries": ["UK"], "cities": [], "isps": []}
+    created, logged, rels = _postprocess_with(Ip(address="203.0.113.7"), row)
+    country = _countries(created)[0]
+    assert country.country_code == "UK"
+    assert country.name == "United Kingdom"
+    assert (country.latitude, country.longitude) == (55.378051, -3.435973)  # GB centroid
+    assert country.nodeLabel == "United Kingdom (UK)"
+    assert len(rels) == 1
+    assert not any("unrecognized" in m for m in logged)  # alias-resolved, not flagged
+
+
+def test_country_node_color_survives_remerge():
+    """`SET n += props` writes nodeColor — a manually-set color is read back
+    and preserved (CVE-twin behavior); a graph-read failure degrades to None,
+    never to a failed scan."""
+    from types import SimpleNamespace
+
+    graph = MagicMock()
+    graph.get_sketch_graph.return_value = SimpleNamespace(
+        nodes=[
+            SimpleNamespace(
+                nodeType="country", nodeLabel="Switzerland (CH)", nodeColor="#ff0000"
+            )
+        ]
+    )
+    enricher = make_enricher(graph=graph)
+    ip = Ip(address="203.0.113.7")
+    enricher._geo = {ip.address: SAMPLE_ROW}
+    enricher.postprocess([], [ip])
+    assert graph.create_node.call_args_list[0].args[0].nodeColor == "#ff0000"
+
+    graph2 = MagicMock()
+    graph2.get_sketch_graph.side_effect = RuntimeError("neo4j down")
+    enricher2 = make_enricher(graph=graph2)
+    enricher2._geo = {ip.address: SAMPLE_ROW}
+    enricher2.postprocess([], [ip])  # must not raise
+    assert graph2.create_node.call_args_list[0].args[0].nodeColor is None
+
+
+def test_multiple_unknown_codes_joined_in_one_message():
+    row = {"events": 9, "countries": ["CH", "XYZ", "Q1"], "cities": [], "isps": []}
+    created, logged, rels = _postprocess_with(Ip(address="203.0.113.7"), row)
+    assert [c.country_code for c in _countries(created)] == ["CH", "Q1", "XYZ"]
+    assert len(rels) == 3
+    assert any(
+        "created country nodes CH, Q1, XYZ + GEOLOCATED_IN; "
+        "unrecognized country code(s): Q1, XYZ" in m
+        for m in logged
+    )
+
+
+def test_country_node_carries_mappin_icon():
+    """Enricher-written nodes need nodeIcon explicitly — the renderer's
+    TYPE_TO_ICON fallback never learned 'country' (FileQuestion otherwise)."""
+    graph = MagicMock()
+    enricher = make_enricher(graph=graph)
+    ip = Ip(address="203.0.113.7")
+    enricher._geo = {ip.address: SAMPLE_ROW}
+    enricher.postprocess([], [ip])
+    wrapped = [c.args[0] for c in graph.create_node.call_args_list]
+    assert len(wrapped) == 1
+    assert wrapped[0].nodeType == "country"
+    assert wrapped[0].nodeIcon == "MapPin"
+    assert wrapped[0].nodeLabel == "Switzerland (CH)"
 
 
 def test_country_toggle_off_keeps_stamping():
@@ -319,16 +409,23 @@ def test_country_codes_canonicalized_and_deduped():
     row = {"events": 10, "countries": ["ch", "CH", " de "], "cities": [], "isps": []}
     created, _, rels = _postprocess_with(Ip(address="203.0.113.7"), row)
     assert [c.country_code for c in _countries(created)] == ["CH", "DE"]
-    assert [c.nodeLabel for c in _countries(created)] == ["CH", "DE"]
+    assert [c.nodeLabel for c in _countries(created)] == [
+        "Switzerland (CH)",
+        "Germany (DE)",
+    ]
     assert len(rels) == 2
 
 
-def test_malformed_country_code_flagged_not_dropped():
+def test_unrecognized_country_code_flagged_not_dropped():
     row = {"events": 5, "countries": ["XYZ"], "cities": [], "isps": []}
     created, logged, rels = _postprocess_with(Ip(address="203.0.113.7"), row)
-    assert _countries(created)[0].country_code == "XYZ"  # records what telemetry said
+    country = _countries(created)[0]
+    assert country.country_code == "XYZ"  # records what telemetry said
+    assert country.name is None  # no display data to invent
+    assert country.latitude is None and country.longitude is None
+    assert country.nodeLabel == "XYZ"  # code-only label fallback
     assert len(rels) == 1
-    assert any("non-alpha-2 code(s): XYZ" in m for m in logged)
+    assert any("unrecognized country code(s): XYZ" in m for m in logged)
 
 
 def test_confirms_message_survives_country_mode():
@@ -361,7 +458,8 @@ async def test_execute_end_to_end(monkeypatch):
     assert len(results) == 1
     assert "ago(14d)" in fake.queries[0]
     # back-fill writes the IP node; default country mode adds one Country
-    # node and one GEOLOCATED_IN edge
-    assert graph.create_node_from_flowsint_type.call_count == 2
+    # node (GraphNode wrapper path, for the icon) and one GEOLOCATED_IN edge
+    assert graph.create_node_from_flowsint_type.call_count == 1
+    assert graph.create_node.call_count == 1
     assert graph.create_relationship.call_count == 1
     assert graph.flush.called
