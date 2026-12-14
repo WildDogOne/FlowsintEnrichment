@@ -16,9 +16,9 @@ digit only ("+49 1**********"). phoneType and smsSignInState stay as before.
 mask_phone_number() is the SINGLE implementation of that masked view — the
 per-method nodes (custom/entra/mfa_method_type.py) go through it too, so a
 full number cannot leak through one path and not the other. phone_hash()
-(added 14.12) derives a short SHA-256 correlation tag from the same E.164
-parse so identical numbers on different accounts are recognizable — see its
-docstring for the accepted brute-force caveat.
+and email_hash() (added 14.12) derive short SHA-256 correlation tags from
+the number/address so identical values on different accounts are
+recognizable — see their docstrings for the accepted brute-force caveat.
 
 Endpoint facts (live-probed 12.12/13 app-only): /users/<key>/authentication/
 methods accepts BOTH UPN and object-Guid keys (no signInActivity-style key
@@ -127,6 +127,19 @@ def phone_hash(raw: Any) -> str:
     if not canonical:
         return ""
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:8]
+
+
+def email_hash(raw: Any) -> str:
+    """Correlation tag for a registered email address: first 8 hex of the
+    SHA-256 over the normalized address (trimmed, lowercased — Entra treats
+    addresses case-insensitively). Same tag on different accounts = same
+    address; the address itself is NEVER returned (owner privacy rule).
+    Same accepted brute-force/enumeration caveat as phone_hash (14.12) —
+    pseudonymised, not encrypted, PII. "" when there is nothing to hash."""
+    text = str(raw or "").strip().lower()
+    if "@" not in text:
+        return ""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
 
 
 def created_datetimes(methods: List[Dict[str, Any]]) -> List[str]:

@@ -148,8 +148,9 @@ def test_inventory_and_node_paths_mask_identically():
 
 
 # ---------------------------------------------------------------------------
-# phone_hash correlation tag (owner decision 14.12: masking made every CH
-# mobile render as "+41 7********" — shared numbers were invisible)
+# phone_hash/email_hash correlation tags (owner decision 14.12: masking made
+# every CH mobile render as "+41 7********", and email methods had NO detail
+# at all — shared numbers/addresses were invisible)
 # ---------------------------------------------------------------------------
 def test_phone_hash_is_stable_and_format_insensitive():
     from flowsint_enrichers.custom.entra.mfa_facts import phone_hash
@@ -198,9 +199,49 @@ def test_shared_phone_number_shares_tag_but_stays_distinct_nodes():
 
 def test_non_phone_methods_get_no_tag():
     records = build_method_records(METHODS)
-    assert all(r.phone_hash is None for r in records if r.method_type != "phone")
+    plain = [r for r in records if r.method_type not in ("phone", "email")]
+    assert all(r.phone_hash is None and r.email_hash is None for r in plain)
     phone = [r for r in records if r.method_type == "phone"][0]
+    email = [r for r in records if r.method_type == "email"][0]
     assert phone.phone_hash and f"#{phone.phone_hash}" in phone.nodeLabel
+    assert email.email_hash and f"#{email.email_hash}" in email.nodeLabel
+    assert phone.email_hash is None and email.phone_hash is None
+
+
+def test_email_hash_is_normalized_and_discriminating():
+    from flowsint_enrichers.custom.entra.mfa_facts import email_hash
+
+    a = email_hash("  Attacker@Drop.Example ")
+    assert a == email_hash("attacker@drop.example")  # Entra is case-insensitive
+    assert len(a) == 8 and all(c in "0123456789abcdef" for c in a)
+    assert email_hash("attacker@other.example") != a
+    assert email_hash(None) == "" and email_hash("no-at-sign") == ""
+
+
+def test_shared_email_shares_tag_but_stays_distinct_nodes():
+    """Same address on two accounts: same tag (the correlation), different
+    Entra method ids (the MERGE identity) — and the address itself nowhere."""
+    methods_a = [
+        {
+            "@odata.type": "#microsoft.graph.emailAuthenticationMethod",
+            "id": "e1",
+            "emailAddress": "Attacker@Drop.Example",
+        }
+    ]
+    methods_b = [
+        {
+            "@odata.type": "#microsoft.graph.emailAuthenticationMethod",
+            "id": "e2",
+            "emailAddress": "attacker@drop.example",
+        }
+    ]
+    ra = build_method_records(methods_a)[0]
+    rb = build_method_records(methods_b)[0]
+    assert ra.email_hash == rb.email_hash
+    tag = ra.email_hash
+    assert ra.nodeLabel == f"email · #{tag} (e1)"
+    assert rb.nodeLabel == f"email · #{tag} (e2)"
+    assert "attacker@drop.example" not in ra.nodeLabel + repr(ra.model_dump())
 
 
 def test_node_icon_is_a_lucide_export_name_not_a_kebab_slug():

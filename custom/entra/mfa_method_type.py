@@ -34,11 +34,12 @@ Privacy (same owner rule as custom/entra/mfa_facts.py, applies to labels too):
 full phone numbers, email addresses, TOTP secret keys and password fields are
 never written — a phone method's label detail is the masked number plus the
 country code (the foreign-code-on-a-CH-account signal stays visible). Since
-14.12 the label also carries a `#xxxxxxxx` correlation tag (phone_hash, first
-8 hex of SHA-256 over E.164): the masked view alone made EVERY CH mobile look
-like "+41 7********", so shared-SIM links were invisible. Owner accepted the
-known caveat (unsalted phone hashes are brute-forceable — pseudonymised, not
-encrypted, PII).
+14.12 phone AND email methods also carry a `#xxxxxxxx` correlation tag
+(phone_hash/email_hash, first 8 hex of SHA-256): masking made every CH mobile
+look like "+41 7********", and an email method had NO detail at all — shared
+numbers/addresses across accounts were invisible. Owner accepted the known
+caveat (unsalted hashes are brute-forceable — pseudonymised, not encrypted,
+PII).
 
 MERGE semantics to know before reading a graph: `nodeProperties` are written
 with exclude_unset onto `SET n += props`, so method facts are ADDITIVE across
@@ -59,6 +60,7 @@ from flowsint_types.registry import flowsint_type
 
 from .mfa_facts import (
     clean_iso,
+    email_hash,
     mask_phone_number,
     mfa_methods,
     method_short_name,
@@ -186,6 +188,8 @@ def build_method_records(methods: List[Dict[str, Any]], now: Optional[datetime] 
             data["phone_masked"] = masked
         if (tag := phone_hash(method.get("phoneNumber"))):
             data["phone_hash"] = tag
+        if (etag := email_hash(method.get("emailAddress"))):
+            data["email_hash"] = etag
 
         records.append(MfaMethod(**data))
     return records
@@ -278,6 +282,13 @@ class MfaMethod(FlowsintType):
         "see custom/entra/mfa_facts.phone_hash)",
         title="Phone (hash)",
     )
+    email_hash: Optional[str] = Field(
+        None,
+        description="First 8 hex of SHA-256 over the normalized address — correlation "
+        "tag: same address on different accounts, same tag (the address itself is "
+        "never stored; see custom/entra/mfa_facts.email_hash)",
+        title="Email (hash)",
+    )
     sms_signin_state: Optional[str] = Field(
         None, description="smsSignInState — phone methods only", title="SMS Sign-in State"
     )
@@ -300,14 +311,16 @@ class MfaMethod(FlowsintType):
 
     @model_validator(mode="after")
     def normalize_and_label(self) -> Self:
-        # "type · detail #phone-tag (entra method id)" — the id is what keeps
-        # two accounts' identically-named devices from merging into one
-        # sketch-wide node; the phone tag is what makes a shared number
-        # VISIBLE despite masking (label is MERGE identity: the tag is
-        # deterministic per number, so re-runs merge cleanly).
+        # "type · detail #correlation-tag (entra method id)" — the id is what
+        # keeps two accounts' identically-named devices from merging into one
+        # sketch-wide node; the tag (phone/email methods, 14.12) is what makes
+        # a shared number or address VISIBLE despite masking. The tag is
+        # deterministic per value, so re-runs merge cleanly (label is the
+        # MERGE identity).
         self.method_type = self.method_type.strip()
         detail = self.detail
-        if (tag := (self.phone_hash or "").strip()):
+        tag = (self.phone_hash or self.email_hash or "").strip()
+        if tag:
             detail = f"{detail} #{tag}" if detail else f"#{tag}"
         head = f"{self.method_type} · {detail}" if detail else self.method_type
         method_id = (self.entra_method_id or "").strip()
