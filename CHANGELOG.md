@@ -458,6 +458,18 @@ shapes re-probed app-only against the tenant before shipping):
    delete them and re-run the enricher instead of re-running alone, or old
    and new nodes coexist as duplicates. 317 tests total (6 new).
 
+Added (purely local — no external API, so no live probe required):
+
+- **`username_to_domain`** enricher — UPN-style `Username` nodes
+  (`jsmith@contoso.com`, `jsmith@sub.contoso.com`) get their e-mail domain:
+  one `Domain` node + `Username -[HAS_DOMAIN]-> Domain` edge, same shape as
+  upstream `email_to_domain`, so the domain-side enrichers (dns/whois/asn/…)
+  are one click from an account node. The FULL right-hand side is kept
+  (subdomains are not reduced — that is `domain_to_root_domain`'s job);
+  split at the LAST `@`. Bare usernames (`jsmith`, `CORP\jsmith`) and
+  invalid domain parts (`jsmith@localhost`) get an explicit graph message,
+  never a fake node or a failed scan. 328 tests total (11 new).
+
 ## Planned
 
 - inverse identity enrichers now unlocked by the code-defined types

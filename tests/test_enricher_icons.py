@@ -55,4 +55,4 @@ def test_every_custom_enricher_icon_is_a_type_to_icon_key():
             "the sidebar would show the FileQuestion fallback"
         )
         checked += 1
-    assert checked >= 16  # all 16 custom enrichers must be visible to the check
+    assert checked >= 17  # all 17 custom enrichers must be visible to the check
