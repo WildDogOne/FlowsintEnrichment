@@ -403,14 +403,18 @@ async def test_one_method_node_per_method_plus_has_mfa_edge(monkeypatch):
 async def test_method_node_labels_carry_detail_and_the_entra_method_id(monkeypatch):
     """nodeLabel is the sketch-wide MERGE key — the Entra method id is what
     keeps two accounts' identically-named devices apart (custom/entra/
-    mfa_method_type.py), and the detail part never contains PII."""
+    mfa_method_type.py), and the detail part never contains PII — phone
+    methods carry the #phone_hash correlation tag instead (14.12)."""
+    from flowsint_enrichers.custom.entra.mfa_facts import phone_hash
+
     _, _, graph = await _run(monkeypatch, FakeClient())
+    h1, h2 = phone_hash("+491705550100"), phone_hash("+12015550100")
     assert sorted(n.nodeLabel for n in _method_nodes(graph)) == [
         "email (e1)",
         "fido2 · YubiKey 5 (f1)",
         "microsoftAuthenticator · iPhone (ma1)",
-        "phone · mobile +49 1********* (ph1)",
-        "phone · office +1 2********* (ph2)",
+        f"phone · mobile +49 1********* #{h1} (ph1)",
+        f"phone · office +1 2********* #{h2} (ph2)",
         "softwareOath (o1)",
         "windowsHelloForBusiness · WHfB Surface (w1)",
     ]

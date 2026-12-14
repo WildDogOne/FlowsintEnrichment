@@ -54,12 +54,15 @@ custom/entra/client.py):
       addresses and password-method fields are NEVER stored; E.164 country
       codes stay visible (foreign code on a domestic account = SIM signal):
       mfa_phone_country_codes ("+41,+49"), mfa_phone_masked
-      ("+49 1**********").
+      ("+49 1**********"). Since 14.12 the METHOD NODES additionally carry a
+      phone_hash correlation tag (label + property: same number on different
+      accounts = same tag; accepted brute-force caveat documented in
+      custom/entra/mfa_facts.phone_hash).
    -> plus one MfaMethod node per non-password method (the password is not
       MFA) and a `HAS_MFA` edge from the account. Per-node facts:
       method_type, entra_method_id, registered_at, age_days (at scan time),
       last_used_at, display_name/device_tag,
-      phone_type/phone_country_code/phone_masked/sms_signin_state,
+      phone_type/phone_country_code/phone_masked/phone_hash/sms_signin_state,
       passkey_type/attestation_level/authenticator_model, key_strength,
       source. Re-probed 13.12: every method object carries a stable `id`;
       createdDateTime exists ONLY for password, microsoftAuthenticator, fido2

@@ -15,7 +15,10 @@ registered (e.g. "+41,+49"), mfa_phone_masked shows code + first national
 digit only ("+49 1**********"). phoneType and smsSignInState stay as before.
 mask_phone_number() is the SINGLE implementation of that masked view — the
 per-method nodes (custom/entra/mfa_method_type.py) go through it too, so a
-full number cannot leak through one path and not the other.
+full number cannot leak through one path and not the other. phone_hash()
+(added 14.12) derives a short SHA-256 correlation tag from the same E.164
+parse so identical numbers on different accounts are recognizable — see its
+docstring for the accepted brute-force caveat.
 
 Endpoint facts (live-probed 12.12/13 app-only): /users/<key>/authentication/
 methods accepts BOTH UPN and object-Guid keys (no signInActivity-style key
@@ -32,6 +35,7 @@ module (custom/entra/mfa_method_type.py imports these helpers, not the other
 way round), so there is no import cycle between the parsing and the node model.
 """
 
+import hashlib
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -96,6 +100,33 @@ def mask_phone_number(raw: Any) -> tuple:
     national = str(parsed.national_number)
     masked = f"{code} {national[0]}{'*' * (len(national) - 1)}" if national else ""
     return code, masked
+
+
+def phone_hash(raw: Any) -> str:
+    """Correlation tag for a registered phone number: first 8 hex of the
+    SHA-256 over the canonical E.164 form (owner decision 14.12). Two accounts
+    that registered the SAME number get the SAME tag — that is the whole point
+    (the masked view '+41 7********' looks identical for every CH mobile).
+    The full number is never returned, only the tag.
+
+    CAVEAT the owner accepted 14.12: an UNSALTED hash of a phone number is
+    brute-forceable (the CH mobile space is ~10^9 — seconds to reverse), so
+    treat the tag as pseudonymised, not encrypted, PII. Reversible only with
+    a keyed variant (HMAC + deployment secret), deliberately not used here.
+
+    Unparseable numbers fall back to the digit-only raw text (still stable);
+    "" when there is nothing to hash."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = phonenumbers.parse(text, None)
+        canonical = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
+    except phonenumbers.NumberParseException:
+        canonical = "".join(ch for ch in text if ch.isdigit())
+    if not canonical:
+        return ""
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:8]
 
 
 def created_datetimes(methods: List[Dict[str, Any]]) -> List[str]:

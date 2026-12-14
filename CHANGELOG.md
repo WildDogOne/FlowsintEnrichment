@@ -439,6 +439,21 @@ shapes re-probed app-only against the tenant before shipping):
    until the graph reloads (page refresh / sketch switch) — persistence is
    fixed, the same-session live view needs an upstream frontend change.
    311 tests total (39 new).
+ - **Phone methods carry a `#hash` correlation tag** (owner decision 14.12,
+   reported symptom: every CH mobile rendered as the identical `phone · mobile
+   +41 7********` — shared-SIM links across accounts were invisible). New
+   `phone_hash` helper (`custom/entra/mfa_facts.py`): first 8 hex of SHA-256
+   over the canonical E.164 number; unparseable values fall back to digit-only
+   text, empty stays empty. Stored as a `phone_hash` property AND appended to
+   the node label (`phone · mobile +41 7******** #a1b2c3d4 (<guid>)`) — the tag
+   is deterministic per number, so re-runs MERGE cleanly, while the Entra
+   method id keeps registrations distinct nodes. ACCEPTED CAVEAT: an unsalted
+   phone hash is brute-forceable (CH mobile space ~10^9, seconds to reverse) —
+   pseudonymised, not encrypted, PII; a keyed HMAC variant was considered and
+   deliberately not used. MIGRATION: labels are the MERGE identity, so
+   existing mfamethod nodes keep their old (tagless) labels — delete them and
+   re-run the enricher instead of re-running alone, or old and new nodes
+   coexist as duplicates. 315 tests total (4 new).
 
 ## Planned
 

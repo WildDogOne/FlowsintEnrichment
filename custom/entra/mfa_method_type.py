@@ -33,7 +33,12 @@ node itself stays uncolored — facts there remain plain properties.
 Privacy (same owner rule as custom/entra/mfa_facts.py, applies to labels too):
 full phone numbers, email addresses, TOTP secret keys and password fields are
 never written — a phone method's label detail is the masked number plus the
-country code (the foreign-code-on-a-CH-account signal stays visible).
+country code (the foreign-code-on-a-CH-account signal stays visible). Since
+14.12 the label also carries a `#xxxxxxxx` correlation tag (phone_hash, first
+8 hex of SHA-256 over E.164): the masked view alone made EVERY CH mobile look
+like "+41 7********", so shared-SIM links were invisible. Owner accepted the
+known caveat (unsalted phone hashes are brute-forceable — pseudonymised, not
+encrypted, PII).
 
 MERGE semantics to know before reading a graph: `nodeProperties` are written
 with exclude_unset onto `SET n += props`, so method facts are ADDITIVE across
@@ -52,7 +57,14 @@ from flowsint_core.core.graph.types import GraphNode, NodeMetadata
 from flowsint_types.flowsint_base import FlowsintType
 from flowsint_types.registry import flowsint_type
 
-from .mfa_facts import clean_iso, mask_phone_number, mfa_methods, method_short_name, parse_iso
+from .mfa_facts import (
+    clean_iso,
+    mask_phone_number,
+    mfa_methods,
+    method_short_name,
+    parse_iso,
+    phone_hash,
+)
 
 # Owner defaults: red for a method added in the last week, orange for the last
 # two weeks, green for anything established. Launch-form params may move them.
@@ -172,6 +184,8 @@ def build_method_records(methods: List[Dict[str, Any]], now: Optional[datetime] 
             data["phone_country_code"] = code
         if masked:
             data["phone_masked"] = masked
+        if (tag := phone_hash(method.get("phoneNumber"))):
+            data["phone_hash"] = tag
 
         records.append(MfaMethod(**data))
     return records
@@ -257,6 +271,13 @@ class MfaMethod(FlowsintType):
         None, description="Country code + first national digit only, e.g. '+49 1*********'",
         title="Phone (masked)",
     )
+    phone_hash: Optional[str] = Field(
+        None,
+        description="First 8 hex of SHA-256 over the E.164 number — correlation tag: "
+        "same number on different accounts, same tag (pseudonymised, not secret — "
+        "see custom/entra/mfa_facts.phone_hash)",
+        title="Phone (hash)",
+    )
     sms_signin_state: Optional[str] = Field(
         None, description="smsSignInState — phone methods only", title="SMS Sign-in State"
     )
@@ -279,10 +300,15 @@ class MfaMethod(FlowsintType):
 
     @model_validator(mode="after")
     def normalize_and_label(self) -> Self:
-        # "type · detail (entra method id)" — the id is what keeps two accounts'
-        # identically-named devices from merging into one sketch-wide node.
+        # "type · detail #phone-tag (entra method id)" — the id is what keeps
+        # two accounts' identically-named devices from merging into one
+        # sketch-wide node; the phone tag is what makes a shared number
+        # VISIBLE despite masking (label is MERGE identity: the tag is
+        # deterministic per number, so re-runs merge cleanly).
         self.method_type = self.method_type.strip()
         detail = self.detail
+        if (tag := (self.phone_hash or "").strip()):
+            detail = f"{detail} #{tag}" if detail else f"#{tag}"
         head = f"{self.method_type} · {detail}" if detail else self.method_type
         method_id = (self.entra_method_id or "").strip()
         self.nodeLabel = f"{head} ({method_id})" if method_id else head

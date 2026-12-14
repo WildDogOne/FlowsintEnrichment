@@ -147,6 +147,62 @@ def test_inventory_and_node_paths_mask_identically():
     assert record.phone_country_code == facts["mfa_phone_country_codes"]
 
 
+# ---------------------------------------------------------------------------
+# phone_hash correlation tag (owner decision 14.12: masking made every CH
+# mobile render as "+41 7********" — shared numbers were invisible)
+# ---------------------------------------------------------------------------
+def test_phone_hash_is_stable_and_format_insensitive():
+    from flowsint_enrichers.custom.entra.mfa_facts import phone_hash
+
+    a = phone_hash("+41791234567")
+    assert a == phone_hash("+41 79 123 45 67")  # canonical E.164: formatting drift never breaks correlation
+    assert len(a) == 8 and all(c in "0123456789abcdef" for c in a)
+    assert phone_hash("+41791234568") != a  # different number -> different tag
+    assert phone_hash(None) == "" and phone_hash("") == ""
+
+
+def test_phone_hash_unparseable_falls_back_to_digits():
+    from flowsint_enrichers.custom.entra.mfa_facts import phone_hash
+
+    assert phone_hash("not-a-phone 555 0100") == phone_hash("5550100")
+    assert phone_hash("--- +++ ---") == ""  # nothing to hash -> no tag
+
+
+def test_shared_phone_number_shares_tag_but_stays_distinct_nodes():
+    """Same number on two accounts: same tag (the correlation), different
+    Entra method ids (the MERGE identity) — correlated, never collapsed."""
+    methods_a = [
+        {
+            "@odata.type": "#microsoft.graph.phoneAuthenticationMethod",
+            "id": "ph1",
+            "phoneNumber": "+41791234567",
+            "phoneType": "mobile",
+        }
+    ]
+    methods_b = [
+        {
+            "@odata.type": "#microsoft.graph.phoneAuthenticationMethod",
+            "id": "ph2",
+            "phoneNumber": "+41 79 123 45 67",
+            "phoneType": "mobile",
+        }
+    ]
+    ra = build_method_records(methods_a)[0]
+    rb = build_method_records(methods_b)[0]
+    assert ra.phone_hash == rb.phone_hash
+    tag = ra.phone_hash
+    assert ra.nodeLabel == f"phone · mobile +41 7******** #{tag} (ph1)"
+    assert rb.nodeLabel == f"phone · mobile +41 7******** #{tag} (ph2)"
+    assert ra.nodeLabel != rb.nodeLabel
+
+
+def test_non_phone_methods_get_no_tag():
+    records = build_method_records(METHODS)
+    assert all(r.phone_hash is None for r in records if r.method_type != "phone")
+    phone = [r for r in records if r.method_type == "phone"][0]
+    assert phone.phone_hash and f"#{phone.phone_hash}" in phone.nodeLabel
+
+
 def test_node_icon_is_a_lucide_export_name_not_a_kebab_slug():
     """UI contract: nodeIcon is resolved with `nodeIcon in LucideIcons`
     (hooks/use-icon.tsx) and `lucideIcons[iconName]` (graph image-cache), i.e.
