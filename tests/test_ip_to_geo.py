@@ -4,8 +4,10 @@ from unittest.mock import MagicMock
 import pytest
 
 from flowsint_enrichers import ENRICHER_REGISTRY
+from flowsint_enrichers.custom.ip.country_type import Country
 from flowsint_enrichers.custom.ip.to_geo import IpToGeoEnricher
 from flowsint_types.ip import Ip
+from flowsint_types.registry import TYPE_REGISTRY
 
 SAMPLE_ROW = {
     "events": 1234,
@@ -56,11 +58,11 @@ def make_enricher(graph=None, **params):
     )
 
 
-def _postprocess_with(ip, row):
-    """Run postprocess for one IP with a canned summary row; return the
-    node object(s) written and the graph messages logged."""
+def _postprocess_with(ip, row, **params):
+    """Run postprocess for one IP with a canned summary row; return the node
+    objects written, the graph messages logged, and the relationship calls."""
     graph = MagicMock()
-    enricher = make_enricher(graph=graph)
+    enricher = make_enricher(graph=graph, **params)
     enricher._geo = {ip.address: row}
     enricher.postprocess([], [ip])
     created = [
@@ -68,7 +70,19 @@ def _postprocess_with(ip, row):
         for c in graph.create_node_from_flowsint_type.call_args_list
     ]
     logged = [c.args[0] for c in graph.log_graph_message.call_args_list]
-    return created, logged
+    rels = [
+        (c.kwargs["from_obj"], c.kwargs["to_obj"], c.kwargs["rel_label"])
+        for c in graph.create_relationship.call_args_list
+    ]
+    return created, logged, rels
+
+
+def _ips(created):
+    return [c for c in created if isinstance(c, Ip)]
+
+
+def _countries(created):
+    return [c for c in created if isinstance(c, Country)]
 
 
 # ---------------------------------------------------------------------------
@@ -89,7 +103,7 @@ def test_metadata():
 
 def test_params_schema_has_no_vault_fields():
     schema = IpToGeoEnricher.get_params_schema()
-    assert {p["name"] for p in schema} == {"days"}
+    assert {p["name"] for p in schema} == {"days", "create_country_node"}
     assert all(p["type"] != "vaultSecret" for p in schema)
 
 
@@ -194,18 +208,20 @@ async def test_failed_queries_stay_throttled(monkeypatch):
 # Stamping rules (the whole point of this enricher)
 # ---------------------------------------------------------------------------
 def test_unambiguous_geo_is_back_filled():
-    created, logged = _postprocess_with(Ip(address="203.0.113.7"), SAMPLE_ROW)
-    assert len(created) == 1
-    stamped = created[0]
+    created, logged, _ = _postprocess_with(Ip(address="203.0.113.7"), SAMPLE_ROW)
+    assert len(_ips(created)) == 1
+    stamped = _ips(created)[0]
     assert (stamped.country, stamped.city, stamped.isp) == ("CH", "Zurich", "Some ISP")
     assert stamped.nodeLabel == "203.0.113.7"  # identity preserved
     assert any("country=CH" in m for m in logged)
 
 
 def test_existing_values_are_never_overwritten():
-    created, logged = _postprocess_with(Ip(address="203.0.113.7", country="DE"), SAMPLE_ROW)
-    assert created[0].country == "DE"
-    assert created[0].city == "Zurich"  # empty fields still filled
+    created, logged, _ = _postprocess_with(
+        Ip(address="203.0.113.7", country="DE"), SAMPLE_ROW
+    )
+    assert _ips(created)[0].country == "DE"
+    assert _ips(created)[0].city == "Zurich"  # empty fields still filled
     assert any("city=Zurich" in m for m in logged)
     # honesty: the contradiction is surfaced, not silently swallowed
     assert any("country: telemetry CH vs node DE (not overwritten)" in m for m in logged)
@@ -213,46 +229,115 @@ def test_existing_values_are_never_overwritten():
 
 def test_matching_geo_says_confirms():
     ip = Ip(address="203.0.113.7", country="CH", city="Zurich", isp="Some ISP")
-    created, logged = _postprocess_with(ip, SAMPLE_ROW)
-    assert (created[0].country, created[0].city, created[0].isp) == ("CH", "Zurich", "Some ISP")
+    created, logged, _ = _postprocess_with(ip, SAMPLE_ROW, create_country_node="false")
+    stamped = _ips(created)[0]
+    assert (stamped.country, stamped.city, stamped.isp) == ("CH", "Zurich", "Some ISP")
     assert any("telemetry confirms it" in m for m in logged)
 
 
 def test_events_without_geo_columns_stay_open():
     row = {"events": 42, "countries": [], "cities": [], "isps": []}
-    created, logged = _postprocess_with(Ip(address="203.0.113.7"), row)
-    assert created[0].country is None
+    created, logged, rels = _postprocess_with(Ip(address="203.0.113.7"), row)
+    assert _ips(created)[0].country is None
     assert any("no geo data in telemetry" in m for m in logged)
     assert not any("confirms" in m for m in logged)
+    assert _countries(created) == [] and rels == []  # no evidence, no nodes
 
 
 def test_extra_properties_survive_the_stamp_round_trip():
     """_stamped rebuilds the Ip via model_dump — evidence props other
     enrichers stamped (and manual notes) must not be silently lost."""
     ip = Ip.model_construct(address="203.0.113.7", note="handwritten", xdr_contact_count=7)
-    created, _ = _postprocess_with(ip, SAMPLE_ROW)
-    assert created[0].country == "CH"
-    assert created[0].note == "handwritten"
-    assert created[0].xdr_contact_count == 7
+    created, _, _ = _postprocess_with(ip, SAMPLE_ROW)
+    assert _ips(created)[0].country == "CH"
+    assert _ips(created)[0].note == "handwritten"
+    assert _ips(created)[0].xdr_contact_count == 7
 
 
 def test_mixed_telemetry_stamps_nothing_ambiguous():
     row = {"events": 500, "countries": ["CH", "DE"], "cities": ["Zurich"], "isps": []}
-    created, logged = _postprocess_with(Ip(address="203.0.113.7"), row)
-    assert created[0].country is None  # a country mix is not a location
-    assert created[0].city == "Zurich"  # unambiguous city still stamps
+    created, logged, _ = _postprocess_with(Ip(address="203.0.113.7"), row)
+    assert _ips(created)[0].country is None  # a country mix is not a location
+    assert _ips(created)[0].city == "Zurich"  # unambiguous city still stamps
     assert any("mixed countries=CH, DE" in m for m in logged)
 
 
 def test_zero_hits_and_failure_never_stamp_and_stay_distinct():
-    created, logged = _postprocess_with(Ip(address="198.51.100.9"), {})
-    assert created[0].country is None
+    created, logged, rels = _postprocess_with(Ip(address="198.51.100.9"), {})
+    assert _ips(created)[0].country is None
     assert any("No CloudAppEvents traffic" in m for m in logged)
+    assert _countries(created) == [] and rels == []
 
-    created, logged = _postprocess_with(Ip(address="203.0.113.7"), None)
-    assert created[0].country is None
+    created, logged, rels = _postprocess_with(Ip(address="203.0.113.7"), None)
+    assert _ips(created)[0].country is None
     assert any("FAILED" in m for m in logged)
     assert not any("No CloudAppEvents traffic" in m for m in logged)
+    assert _countries(created) == [] and rels == []
+
+
+# ---------------------------------------------------------------------------
+# Country node mode (launch toggle, default ON)
+# ---------------------------------------------------------------------------
+def test_country_type_is_registered():
+    assert TYPE_REGISTRY.get("Country") is Country
+    assert TYPE_REGISTRY.get_lowercase("country") is Country
+
+
+def test_country_node_and_edge_by_default():
+    created, logged, rels = _postprocess_with(Ip(address="203.0.113.7"), SAMPLE_ROW)
+    countries = _countries(created)
+    assert [c.country_code for c in countries] == ["CH"]
+    assert countries[0].nodeLabel == "CH"  # the MERGE key
+    assert len(rels) == 1
+    from_obj, to_obj, rel_label = rels[0]
+    assert isinstance(from_obj, Ip) and from_obj.nodeLabel == "203.0.113.7"
+    assert isinstance(to_obj, Country) and to_obj.country_code == "CH"
+    assert rel_label == "GEOLOCATED_IN"
+    assert any("created country node CH + GEOLOCATED_IN" in m for m in logged)
+
+
+def test_country_toggle_off_keeps_stamping():
+    created, logged, rels = _postprocess_with(
+        Ip(address="203.0.113.7"), SAMPLE_ROW, create_country_node="false"
+    )
+    assert _countries(created) == []
+    assert rels == []
+    assert _ips(created)[0].country == "CH"  # field stamping unaffected
+    assert not any("country node" in m for m in logged)
+
+
+def test_mixed_countries_create_one_node_each():
+    row = {"events": 500, "countries": ["CH", "DE"], "cities": ["Zurich"], "isps": []}
+    created, logged, rels = _postprocess_with(Ip(address="203.0.113.7"), row)
+    assert [c.country_code for c in _countries(created)] == ["CH", "DE"]
+    assert [r[2] for r in rels] == ["GEOLOCATED_IN", "GEOLOCATED_IN"]
+    assert _ips(created)[0].country is None  # field stamping stays strict
+    assert any("created country nodes CH, DE + GEOLOCATED_IN" in m for m in logged)
+
+
+def test_country_codes_canonicalized_and_deduped():
+    row = {"events": 10, "countries": ["ch", "CH", " de "], "cities": [], "isps": []}
+    created, _, rels = _postprocess_with(Ip(address="203.0.113.7"), row)
+    assert [c.country_code for c in _countries(created)] == ["CH", "DE"]
+    assert [c.nodeLabel for c in _countries(created)] == ["CH", "DE"]
+    assert len(rels) == 2
+
+
+def test_malformed_country_code_flagged_not_dropped():
+    row = {"events": 5, "countries": ["XYZ"], "cities": [], "isps": []}
+    created, logged, rels = _postprocess_with(Ip(address="203.0.113.7"), row)
+    assert _countries(created)[0].country_code == "XYZ"  # records what telemetry said
+    assert len(rels) == 1
+    assert any("non-alpha-2 code(s): XYZ" in m for m in logged)
+
+
+def test_confirms_message_survives_country_mode():
+    ip = Ip(address="203.0.113.7", country="CH", city="Zurich", isp="Some ISP")
+    _, logged, rels = _postprocess_with(ip, SAMPLE_ROW)
+    assert any(
+        "telemetry confirms it — created country node CH" in m for m in logged
+    )
+    assert len(rels) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -275,7 +360,8 @@ async def test_execute_end_to_end(monkeypatch):
 
     assert len(results) == 1
     assert "ago(14d)" in fake.queries[0]
-    # back-fill writes the node, creates no edges
-    assert graph.create_node_from_flowsint_type.called
-    assert graph.create_relationship.call_count == 0
+    # back-fill writes the IP node; default country mode adds one Country
+    # node and one GEOLOCATED_IN edge
+    assert graph.create_node_from_flowsint_type.call_count == 2
+    assert graph.create_relationship.call_count == 1
     assert graph.flush.called

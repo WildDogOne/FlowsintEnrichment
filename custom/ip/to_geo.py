@@ -6,14 +6,20 @@ telemetry (Office/Microsoft 365 traffic seen for that client IP), so no
 IOC ever leaves the network — settles the geo/OPSEC decision from the
 graph-conventions note.
 
-No new nodes or edges: the enricher back-fills the existing `Ip` node's
-upstream fields `country`/`city`/`isp` (they exist on the model). Stamping
-is evidence-gated and conservative:
+Field stamping adds no new nodes or edges: it back-fills the existing `Ip`
+node's upstream fields `country`/`city`/`isp` (they exist on the model).
+The `create_country_node` launch toggle (default on) additionally MERGEs a
+code-defined `Country` node per DISTINCT observed CountryCode and a
+`GEOLOCATED_IN` edge from the IP (see custom/ip/country_type.py — the
+built-in `Location` type demands address+ZIP the telemetry can never fill).
+A country mix (VPN/roaming) is exactly what separate Country nodes model
+honestly, so unlike field stamping the node mode is NOT single-value gated.
+Stamping is evidence-gated and conservative:
 - a field is only written when the telemetry shows EXACTLY ONE distinct
   value for it (a country mix means "roaming", not a location — reported
   in the graph message instead of being flattened into one string);
 - a field already set on the node is never overwritten (user data wins);
-- zero hits or a failed query never stamp anything.
+- zero hits or a failed query never stamp anything and never mint nodes.
 
 Caveats verified live against the tenant schema:
 - The client-IP column is `IPAddress` (there is NO `ClientIP` column —
@@ -42,6 +48,7 @@ from ..xdr.vault import (
     missing_vault_keys_message,
     resolve_xdr_creds,
 )
+from .country_type import Country
 
 # Defender advanced hunting retention.
 MAX_RETENTION_DAYS = 30
@@ -58,6 +65,9 @@ CloudAppEvents
 
 # telemetry column -> Ip model field
 GEO_FIELDS = (("countries", "country"), ("cities", "city"), ("isps", "isp"))
+
+# Ip -> Country edge label (repo convention: SCREAMING_SNAKE, see README)
+COUNTRY_RELATION = "GEOLOCATED_IN"
 
 
 @flowsint_enricher
@@ -121,6 +131,20 @@ class IpToGeoEnricher(Enricher):
                     "required": False,
                     "default": "30",
                     "description": f"Hunting window in days (max {MAX_RETENTION_DAYS}, Defender retention limit).",
+                },
+                {
+                    "name": "create_country_node",
+                    "type": "select",
+                    "required": False,
+                    "default": "true",
+                    "options": [
+                        {"value": "true", "label": "Yes — Country node + GEOLOCATED_IN per observed country"},
+                        {"value": "false", "label": "No — stamp the IP node fields only"},
+                    ],
+                    "description": "Also create a Country entity node (ISO code, code-defined type) "
+                    "with a GEOLOCATED_IN edge from the IP. One node per DISTINCT "
+                    "CountryCode — VPN/roaming shows several. Requires the image "
+                    "carrying the country type registration (see custom/ip/country_type.py).",
                 },
             ]
         )
@@ -220,6 +244,37 @@ class IpToGeoEnricher(Enricher):
                 )
                 continue
 
+            # Country nodes: one per DISTINCT code — unlike field stamping this
+            # is not single-value gated, a mix is exactly what separate nodes
+            # model honestly (edge MERGE dedups across IPs and runs).
+            country_part = None
+            if self._country_nodes_enabled():
+                malformed = []
+                # normalize BEFORE dedup: telemetry "ch" and "CH" are one node
+                codes = sorted(
+                    {
+                        Country(country_code=c).country_code
+                        for c in self._values(row, "countries")
+                    }
+                )
+                for code in codes:
+                    country = Country(country_code=code)
+                    self.create_node(country)
+                    self.create_relationship(stamped, country, COUNTRY_RELATION)
+                    if not country.is_well_formed:
+                        malformed.append(code)
+                if codes:
+                    plural = "s" if len(codes) > 1 else ""
+                    country_part = (
+                        f"created country node{plural} {', '.join(codes)} "
+                        f"+ {COUNTRY_RELATION}"
+                    )
+                if malformed:
+                    # codes non-empty here, so country_part is always set
+                    country_part = (
+                        f"{country_part}; non-alpha-2 code(s): {', '.join(malformed)}"
+                    )
+
             added = [
                 f
                 for f in ("country", "city", "isp")
@@ -247,7 +302,7 @@ class IpToGeoEnricher(Enricher):
             if parts:
                 self.log_graph_message(
                     f"{ip.address}: CloudAppEvents geo ({row.get('events', '?')} events)"
-                    + (f" — {'; '.join(parts)}." if parts else ".")
+                    f" — {'; '.join(filter(None, (*parts, country_part)))}."
                 )
             elif not any(self._values(row, column) for column, _ in GEO_FIELDS):
                 # Traffic seen, telemetry just carries no geo for it.
@@ -259,12 +314,19 @@ class IpToGeoEnricher(Enricher):
                 # Every geo value on the node matches the telemetry exactly.
                 self.log_graph_message(
                     f"{ip.address}: geo already set on the node, "
-                    "telemetry confirms it."
+                    "telemetry confirms it"
+                    + (f" — {country_part}." if country_part else ".")
                 )
 
         return results
 
     # -- helpers -----------------------------------------------------------
+
+    def _country_nodes_enabled(self) -> bool:
+        """Launch-form select `create_country_node` (default on). The form
+        submits strings, so compare lowercased text, not truthiness."""
+        raw = str(self.params.get("create_country_node", "true")).strip().lower()
+        return raw not in ("false", "0", "no", "off", "")
 
     @staticmethod
     def _values(row: Dict[str, Any], column: str) -> List[str]:

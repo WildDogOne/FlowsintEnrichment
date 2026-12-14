@@ -26,6 +26,7 @@ from flowsint_core.core.services.type_registry_service import TypeRegistryServic
 from ..application.application_type import Application
 from ..cve.cve_type import Cve
 from ..entra.mfa_method_type import MFA_NODE_ICON, MfaMethod
+from ..ip.country_type import Country
 from ..useragent.useragent_type import UserAgent
 from ..xdr.case_types import Alert, Case
 
@@ -42,6 +43,7 @@ CODE_DEFINED_TYPES = [
     (MfaMethod, "method_type", MFA_NODE_ICON),
     (Alert, "alert_id", "Siren"),
     (Case, "incident_id", "Folder"),
+    (Country, "country_code", "MapPin"),
 ]
 
 

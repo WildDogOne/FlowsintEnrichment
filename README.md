@@ -12,7 +12,7 @@ rebuild on every upstream bump — never fork upstream.
 
 ```bash
 make dev-setup   # venv + upstream 1.2.14 packages editable (cloned to .upstream/)
-make test        # 315 tests, fully offline (client + graph service mocked)
+make test        # 335 tests, fully offline (client + graph service mocked)
 make image IMAGE=<your-registry>/flowsint-api:1.2.14-custom.1
 ```
 
@@ -39,7 +39,7 @@ make image IMAGE=<your-registry>/flowsint-api:1.2.14-custom.1
 | `device_to_users` | `Device` (FQDN or short hostname) | `Username` nodes + `LOGGED_ON_TO` (existing Username nodes reused, not duplicated) | inverse of `username_to_devices`: same table/query shape, aggregated per account |
 | `device_to_cve` | `Device` (FQDN or short hostname) | `CVE` nodes + `AFFECTS` (severity color-coded, CVSS desc); `os`/`os_version` back-filled on the device | inverse of `cve_to_devices`: same tables/join, aggregated per CVE, highest CVSS first |
 | `ip_to_devices` | `Ip` | `Device` nodes + `CONTACTED` (contact count/ports/protocols/accounts on the device nodes) | one aggregated `DeviceNetworkEvents` hunting query per IP — which internal devices actually talked to it (beacons out AND connection attempts in) |
-| `ip_to_geo` | `Ip` | back-fills `country`/`city`/`isp` on the `Ip` node (no new nodes/edges) | one aggregated `CloudAppEvents` query per IP — geo/ISP from OUR OWN tenant's M365 telemetry, no third-party geo, no IOC exposure |
+| `ip_to_geo` | `Ip` | back-fills `country`/`city`/`isp` on the `Ip` node; `create_country_node` toggle (default on) also creates `Country` nodes (ISO alpha-2 code = MERGE key) + `GEOLOCATED_IN`, one per DISTINCT CountryCode | one aggregated `CloudAppEvents` query per IP — geo/ISP from OUR OWN tenant's M365 telemetry, no third-party geo, no IOC exposure |
 | `file_to_devices` | `File` (best hash SHA256 > SHA1 > MD5, filename fallback only when hashless) | `Device` nodes + `OBSERVED_ON`; missing hash fields back-filled on the File node | one aggregated `DeviceFileEvents` query per file; every message states the match mode (hash vs filename) |
 | `username_to_processes` | `Username` (UPN/AccountName) | `File` nodes + `EXECUTED` (lowercase filename = MERGE key; ambiguity-gated hash back-fill) | one aggregated `DeviceProcessEvents` query per account, grouped by lowercased process filename (no `Process` type upstream — processes are `File` nodes; exec evidence + devices ride on the node) |
 | `username_to_signins` | `Username` (UPN/AccountName) | `Ip`/`Application`/`UserAgent` nodes + `ROAMED_FROM`/`SIGNED_IN_VIA`/`TRIED_LOGON`/`USES_UA` | two aggregated queries per account (`IdentityLogonEvents` by IP×app×success/fail + `CloudAppEvents` by User-Agent) — the Token-Replay graph in one click; enricher never writes `ATTACKED` (attribution is a human call) |
@@ -87,6 +87,10 @@ Traps that bite graph users (details in the cited docstrings):
   `mfamethod` is code-defined too, but never had a DB row: there the rule is
   **deploy the image before running `username_to_mfa_methods`**, or the first
   method node makes that sketch unrenderable ("Unknown type: mfamethod").
+  `country` is the same no-DB-row case: **deploy the image before running
+  `ip_to_geo` with its default-on country-node toggle** (or the first `country`
+  node breaks the sketch render); `Country` merges on the canonical UPPERCASE
+  alpha-2 code (`custom/ip/country_type.py`).
 
 ## Vault keys
 
@@ -117,6 +121,7 @@ custom/                    # COPY'd into flowsint_enrichers/custom/ inside the i
 ├── device/                # inverse enrichers: device_to_users, device_to_cve
 ├── application/ useragent/# Application / UserAgent type classes (code-defined, shadow old DB types)
 ├── domain/ file/ ip/ website/ username/   # enrichers per input type — see the table above
+│                                          # (ip/ also holds country_type.py: Country entity type)
 ├── patches/               # import-time monkeypatches of upstream behavior (see module docstrings)
 tests/                     # pytest; conftest puts the repo root on flowsint_enrichers.__path__
 Dockerfile                 # FROM upstream:1.2.14 + COPY custom/  (editable install → no pip needed)
