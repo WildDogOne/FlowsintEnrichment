@@ -12,7 +12,7 @@ rebuild on every upstream bump — never fork upstream.
 
 ```bash
 make dev-setup   # venv + upstream 1.2.14 packages editable (cloned to .upstream/)
-make test        # 347 tests, fully offline (client + graph service mocked)
+make test        # 353 tests, fully offline (client + graph service mocked)
 make image IMAGE=<your-registry>/flowsint-api:1.2.14-custom.1
 ```
 
@@ -39,7 +39,7 @@ make image IMAGE=<your-registry>/flowsint-api:1.2.14-custom.1
 | `device_to_users` | `Device` (FQDN or short hostname) | `Username` nodes + `LOGGED_ON_TO` (existing Username nodes reused, not duplicated) | inverse of `username_to_devices`: same table/query shape, aggregated per account |
 | `device_to_cve` | `Device` (FQDN or short hostname) | `CVE` nodes + `AFFECTS` (severity color-coded, CVSS desc); `os`/`os_version` back-filled on the device | inverse of `cve_to_devices`: same tables/join, aggregated per CVE, highest CVSS first |
 | `ip_to_devices` | `Ip` | `Device` nodes + `CONTACTED` (contact count/ports/protocols/accounts on the device nodes) | one aggregated `DeviceNetworkEvents` hunting query per IP — which internal devices actually talked to it (beacons out AND connection attempts in) |
-| `ip_to_geo` | `Ip` | back-fills `country`/`city`/`isp` on the `Ip` node; `create_country_node` toggle (default on) also creates MapPin-icon `Country` nodes (label `"Name (CODE)"`, name + approximate centroid from an embedded generated table) + `GEOLOCATED_IN`, one per DISTINCT CountryCode | one aggregated `CloudAppEvents` query per IP — geo/ISP from OUR OWN tenant's M365 telemetry, no third-party geo, no IOC exposure |
+| `ip_to_geo` | `Ip` | back-fills `country`/`city`/`isp` on the `Ip` node; `create_country_node` toggle (default on) also creates MapPin-icon `Country` nodes (label `"Name (CODE)"`, name + approximate centroid from an embedded generated table) + `GEOLOCATED_IN`, one per DISTINCT CountryCode | one aggregated `CloudAppEvents` query per **chunk of 50 IPs** (`in~` + `summarize by IPAddress`; failed chunk falls back per-IP) — geo/ISP from OUR OWN tenant's M365 telemetry, no third-party geo, no IOC exposure |
 | `file_to_devices` | `File` (best hash SHA256 > SHA1 > MD5, filename fallback only when hashless) | `Device` nodes + `OBSERVED_ON`; missing hash fields back-filled on the File node | one aggregated `DeviceFileEvents` query per file; every message states the match mode (hash vs filename) |
 | `username_to_processes` | `Username` (UPN/AccountName) | `File` nodes + `EXECUTED` (lowercase filename = MERGE key; ambiguity-gated hash back-fill) | one aggregated `DeviceProcessEvents` query per account, grouped by lowercased process filename (no `Process` type upstream — processes are `File` nodes; exec evidence + devices ride on the node) |
 | `username_to_signins` | `Username` (UPN/AccountName) | `Ip`/`Application`/`UserAgent` nodes + `ROAMED_FROM`/`SIGNED_IN_VIA`/`TRIED_LOGON`/`USES_UA` | two aggregated queries per account (`IdentityLogonEvents` by IP×app×success/fail + `CloudAppEvents` by User-Agent) — the Token-Replay graph in one click; enricher never writes `ATTACKED` (attribution is a human call) |

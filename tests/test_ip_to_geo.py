@@ -1,3 +1,4 @@
+import re
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -18,7 +19,12 @@ SAMPLE_ROW = {
 
 
 class FakeClient:
-    """Stands in for MsXdrClient; records queries, replays a canned summary."""
+    """Stands in for MsXdrClient; records queries, replays a canned summary.
+
+    COMBINED queries (`by IPAddress`) get one row PER HITTING address: rows
+    without an explicit IPAddress key have one injected from the query's
+    inline quoted target list (first row -> first target, ...), emulating
+    the summarize-by shape."""
 
     def __init__(self, rows=None, error=None):
         self.rows = rows if rows is not None else [SAMPLE_ROW]
@@ -36,6 +42,15 @@ class FakeClient:
         self.queries.append(query)
         if self.error:
             raise self.error
+        if "by IPAddress" in query:
+            targets = re.findall(r'"([^"]+)"', query)
+            rows = []
+            for i, row in enumerate(self.rows):
+                if row.get("IPAddress") is not None:
+                    rows.append(row)
+                elif i < len(targets):
+                    rows.append({**row, "IPAddress": targets[i]})
+            return rows
         return self.rows
 
 
@@ -125,16 +140,127 @@ async def test_scan_queries_canonicalized_target(monkeypatch):
 
     results = await enricher.scan([Ip.model_construct(address="2001:0DB8::1")])
 
-    # exact live-probed template shape; IPv6 canonicalized (case-sensitive ==)
-    assert fake.queries[0].startswith('let target = "2001:db8::1";')
+    # combined shape, live-probed template; IPv6 canonicalized (case-sensitive
+    # == on the fallback, in~ + lowered row keys on the combined one). The
+    # inline in~ list is load-bearing: a let/dynamic binding 400s this API.
+    assert fake.queries[0].startswith("CloudAppEvents")
     assert "CloudAppEvents" in fake.queries[0]
     assert "ago(14d)" in fake.queries[0]
-    assert "| where IPAddress == target" in fake.queries[0]
+    assert '| where IPAddress in~ ("2001:db8::1")' in fake.queries[0]
+    assert "by IPAddress" in fake.queries[0]
+    assert "dynamic(" not in fake.queries[0]
     # there is no ClientIP column in this tenant's schema
     assert "ClientIP" not in fake.queries[0]
     assert len(results) == 1
     assert results[0].country == "CH"
     assert fake.creds == ("tenant", "client", "secret")
+
+
+@pytest.mark.asyncio
+async def test_combined_query_batches_all_selected_ips(monkeypatch):
+    """N selected IPs = ONE hunting query (below the chunk size), canonicalized
+    and deduped in the inline in~ list — the whole point of the combined
+    shape. Duplicated inputs share one target yet each get stamped."""
+    fake = FakeClient(rows=[
+        {"IPAddress": "203.0.113.7", **SAMPLE_ROW},
+        {"IPAddress": "198.51.100.9", **SAMPLE_ROW},
+    ])
+    monkeypatch.setattr("flowsint_enrichers.custom.ip.to_geo.MsXdrClient", fake)
+    enricher = make_enricher()
+    results = await enricher.scan(
+        [
+            Ip(address="203.0.113.7"),
+            Ip(address="198.51.100.9"),
+            Ip(address="203.0.113.7"),  # duplicate: one target, stamped twice
+        ]
+    )
+    assert len(fake.queries) == 1
+    assert 'IPAddress in~ ("198.51.100.9", "203.0.113.7")' in fake.queries[0]
+    assert len(enricher._geo) == 2  # deduped by raw key
+    assert len(results) == 3  # every input node still stamped
+
+
+@pytest.mark.asyncio
+async def test_case_variant_spellings_share_one_target_and_both_stamp(monkeypatch):
+    """The trickiest part of the targets rework: two raw spellings of ONE
+    canonical address = one query target, one row, BOTH raw keys stamped."""
+    fake = FakeClient(rows=[{"IPAddress": "2001:db8::1", **SAMPLE_ROW}])
+    monkeypatch.setattr("flowsint_enrichers.custom.ip.to_geo.MsXdrClient", fake)
+    enricher = make_enricher()
+    results = await enricher.scan([Ip(address="2001:0DB8::1"), Ip(address="2001:db8::1")])
+    assert len(fake.queries) == 1
+    assert '"2001:db8::1"' in fake.queries[0] and "0DB8" not in fake.queries[0]
+    assert enricher._geo["2001:0DB8::1"]["events"] == 1234
+    assert enricher._geo["2001:db8::1"]["events"] == 1234
+    assert len(results) == 2
+
+
+@pytest.mark.asyncio
+async def test_invalid_and_empty_inputs_never_reach_a_query(monkeypatch):
+    """Non-IP inputs are FAILED without any query (nothing queryable), and an
+    all-invalid or empty selection issues ZERO hunting calls."""
+    fake = FakeClient()
+    monkeypatch.setattr("flowsint_enrichers.custom.ip.to_geo.MsXdrClient", fake)
+    enricher = make_enricher()
+    results = await enricher.scan([Ip.model_construct(address="not-an-ip"),
+                                   Ip.model_construct(address="")])
+    assert fake.queries == []
+    assert enricher._geo["not-an-ip"] is None
+    assert enricher._geo[""] is None
+    assert results == []
+    assert await make_enricher().scan([]) == []
+    assert fake.queries == []  # still zero calls
+
+
+@pytest.mark.asyncio
+async def test_chunking_splits_into_multiple_combined_queries(monkeypatch):
+    """Above the chunk size the selection splits into ceil(N/chunk) queries."""
+    import flowsint_enrichers.custom.ip.to_geo as mod
+
+    assert mod.MAX_IPS_PER_QUERY == 50  # the README's "chunk of 50"
+    monkeypatch.setattr(mod, "MAX_IPS_PER_QUERY", 2)
+    fake = FakeClient(rows=[])
+    monkeypatch.setattr(mod, "MsXdrClient", fake)
+    ips = [Ip(address=f"10.0.0.{i}") for i in range(5)]
+    await make_enricher().scan(ips)
+    assert len(fake.queries) == 3  # 2 + 2 + 1
+    assert all("by IPAddress" in q for q in fake.queries)
+
+
+@pytest.mark.asyncio
+async def test_batch_row_without_address_is_validated_negative(monkeypatch):
+    """A queried address ABSENT from the summarize rows = validated negative
+    ({}), the queried one with a row = stamped."""
+    fake = FakeClient(rows=[{"IPAddress": "1.1.1.1", **SAMPLE_ROW}])
+    monkeypatch.setattr("flowsint_enrichers.custom.ip.to_geo.MsXdrClient", fake)
+    enricher = make_enricher()
+    results = await enricher.scan([Ip(address="1.1.1.1"), Ip(address="2.2.2.2")])
+    assert enricher._geo["1.1.1.1"]["events"] == 1234
+    assert enricher._geo["2.2.2.2"] == {}
+    assert len(results) == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_chunk_falls_back_to_per_address_queries(monkeypatch):
+    """One transport failure must not condemn a whole chunk: the chunk query
+    fails, each address is re-queried in the original per-IP shape, and the
+    per-IP FAILED-vs-negative gate survives."""
+    from flowsint_enrichers.custom.xdr.client import XdrError
+
+    class BatchFailsOnly(FakeClient):
+        def hunting_query(self, query):
+            if "by IPAddress" in query:
+                self.queries.append(query)
+                raise XdrError("boom")  # only the combined query fails
+            return super().hunting_query(query)
+
+    fake = BatchFailsOnly()
+    monkeypatch.setattr("flowsint_enrichers.custom.ip.to_geo.MsXdrClient", fake)
+    enricher = make_enricher()
+    results = await enricher.scan([Ip(address="1.1.1.1"), Ip(address="2.2.2.2")])
+    assert len(fake.queries) == 3  # 1 combined + 2 fallback singles
+    assert all(q["events"] == 1234 for q in enricher._geo.values())
+    assert len(results) == 2
 
 
 @pytest.mark.asyncio
@@ -158,6 +284,7 @@ async def test_failed_query_stays_none(monkeypatch):
     results = await enricher.scan([Ip(address="203.0.113.7")])
     assert results == []
     assert enricher._geo["203.0.113.7"] is None
+    assert len(fake.queries) == 2  # combined attempt + per-address fallback
 
 
 @pytest.mark.asyncio
@@ -198,7 +325,8 @@ async def test_days_is_bounded(monkeypatch):
 @pytest.mark.asyncio
 async def test_failed_queries_stay_throttled(monkeypatch):
     """Failed queries still consume tenant hunting quota — the throttle must
-    not be skipped on the error path (sibling contract)."""
+    not be skipped on the error path (sibling contract). All-error run:
+    1 combined + 2 fallback singles = 3 queries, 2 gaps."""
     import flowsint_enrichers.custom.ip.to_geo as mod
     from flowsint_enrichers.custom.xdr.client import XdrError
 
@@ -207,8 +335,8 @@ async def test_failed_queries_stay_throttled(monkeypatch):
     fake = FakeClient(error=XdrError("boom"))
     monkeypatch.setattr(mod, "MsXdrClient", fake)
     await make_enricher().scan([Ip(address="1.1.1.1"), Ip(address="2.2.2.2")])
-    assert len(fake.queries) == 2
-    assert sleeps == [mod.MIN_QUERY_INTERVAL_SECONDS]  # one sleep between the two
+    assert len(fake.queries) == 3
+    assert sleeps == [mod.MIN_QUERY_INTERVAL_SECONDS] * 2  # gap before queries 2+3
 
 
 # ---------------------------------------------------------------------------
