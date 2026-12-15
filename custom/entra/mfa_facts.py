@@ -6,9 +6,16 @@ username_to_mfa_methods can never drift: overlapping property names
 mfa_phone_types, mfa_sms_signin_state, ...) carry IDENTICAL semantics, so
 re-running either enricher MERGE-upserts consistent values onto the node.
 
-Privacy rule (owner decision 12.12, refined same day, stands for both
-enrichers): full phone numbers, email addresses and password-method fields
-are NEVER returned here. The COUNTRY/REGION CODE however must stay viewable
+Privacy rule (owner decision 12.12, refined same day, amended 15.12 for
+the cleartext toggles): full phone numbers and email addresses are only
+ever returned here through the explicit cleartext helpers
+(full_phone_number/full_email_address), which the node path calls ONLY
+when the matching launch-form toggle is on (sms_cleartext /
+email_cleartext — both default OFF, obfuscated). Password-method fields
+and softwareOath secretKeys are NEVER returned, no toggle exists for
+them. The aggregate mfa_* inventory props on the Username node stay
+obfuscated regardless of the toggles — cleartext only ever lands on the
+per-method MfaMethod nodes. The COUNTRY/REGION CODE however must stay viewable
 — a foreign country code registered on a CH account is the investigative
 signal (attacker SIM): mfa_phone_country_codes lists the E.164 codes as
 registered (e.g. "+41,+49"), mfa_phone_masked shows code + first national
@@ -85,10 +92,11 @@ def mfa_methods(methods: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 def mask_phone_number(raw: Any) -> tuple:
     """(E.164 country code, masked number) for a registered phone method —
-    the ONLY phone view this repo ever writes (owner rule). Returns
+    the DEFAULT phone view this repo writes (owner rule). Returns
     ("", "") when the value is absent or unparseable, so callers never make
     a country-code claim they cannot back up. The full number is never
-    returned, not even to the caller."""
+    returned through this function — the cleartext view exists only behind
+    the sms_cleartext launch toggle (full_phone_number, 15.12)."""
     text = str(raw or "").strip()
     if not text:
         return "", ""
@@ -140,6 +148,33 @@ def email_hash(raw: Any) -> str:
     if "@" not in text:
         return ""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
+
+
+def full_phone_number(raw: Any) -> str:
+    """CLEARMEXT phone view — the full registered number, canonical E.164
+    when parseable, the raw text as registered otherwise ("" when absent).
+
+    Opt-in PII only (owner amendment 15.12): the enricher calls this ONLY
+    when the sms_cleartext launch toggle is on. Consequence of MERGE-
+    additive properties: once a cleartext number is on a node, later
+    obfuscated runs do NOT remove it — the toggle controls WRITING, not
+    erasing."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = phonenumbers.parse(text, None)
+        return phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
+    except phonenumbers.NumberParseException:
+        return text  # unparseable: still the analyst's best cleartext view
+
+
+def full_email_address(raw: Any) -> str:
+    """CLEARMEXT email view — the registered address, trimmed ("" when
+    absent). Same opt-in rule as full_phone_number (email_cleartext
+    toggle, 15.12). Deliberately NOT lowercased to the hash's normalized
+    form: the node records the address as Entra returned it."""
+    return str(raw or "").strip()
 
 
 def created_datetimes(methods: List[Dict[str, Any]]) -> List[str]:

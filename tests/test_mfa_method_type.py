@@ -340,6 +340,70 @@ def test_source_is_stamped_for_provenance():
 
 
 # ---------------------------------------------------------------------------
+# Cleartext PII toggles (owner amendment 15.12: sms_cleartext/email_cleartext
+# launch params, both default OFF — opt in when the number/address itself
+# must be seen, e.g. to call it back)
+# ---------------------------------------------------------------------------
+def test_cleartext_off_by_default_and_opt_in_per_channel():
+    from flowsint_enrichers.custom.entra.mfa_method_type import build_method_records as bmr
+
+    default = bmr(METHODS)
+    assert all(r.phone_cleartext is None and r.email_cleartext is None for r in default)
+
+    only_sms = bmr(METHODS, sms_cleartext=True)
+    phone = [r for r in only_sms if r.method_type == "phone"][0]
+    email = [r for r in only_sms if r.method_type == "email"][0]
+    assert phone.phone_cleartext == "+491705550100"
+    assert phone.email_cleartext is None and email.email_cleartext is None
+
+    only_email = bmr(METHODS, email_cleartext=True)
+    email = [r for r in only_email if r.method_type == "email"][0]
+    phone = [r for r in only_email if r.method_type == "phone"][0]
+    assert email.email_cleartext == "attacker@drop.example"
+    assert phone.phone_cleartext is None
+
+    # the toggles cover phone/email ONLY — password + TOTP secrets stay
+    # unreachable no matter what is switched on
+    both = bmr(METHODS, sms_cleartext=True, email_cleartext=True)
+    blob = repr([(r.nodeLabel, r.model_dump()) for r in both])
+    for leak in ("pw-secret-never-stored", "TOTP-SECRET-NEVER-STORED",
+                 "AA-GUID-VALUE", "CERT-BLOB"):
+        assert leak not in blob
+
+
+def test_cleartext_never_touches_the_label_or_the_masked_views():
+    """nodeLabel is the sketch-wide MERGE key — it must be IDENTICAL whether
+    the toggles are on or off, and the masked/hash views stay written."""
+    off = build_method_records(METHODS)
+    on = build_method_records(METHODS, sms_cleartext=True, email_cleartext=True)
+    labels_off = sorted(r.nodeLabel for r in off)
+    labels_on = sorted(r.nodeLabel for r in on)
+    assert labels_off == labels_on
+
+    phone = [r for r in on if r.method_type == "phone"][0]
+    assert phone.phone_cleartext == "+491705550100"  # additive, on top of...
+    assert (phone.phone_country_code, phone.phone_masked, phone.phone_hash) == (
+        "+49", "+49 1*********", phone.phone_hash,
+    )
+    assert f"#{phone.phone_hash}" in phone.nodeLabel
+    assert "+491705550100" not in phone.nodeLabel
+
+
+def test_full_phone_number_and_email_views():
+    from flowsint_enrichers.custom.entra.mfa_facts import full_email_address, full_phone_number
+
+    # canonical E.164 when parseable...
+    assert full_phone_number("+49 170 555 01 00") == "+491705550100"
+    assert full_phone_number(" +41791234567 ") == "+41791234567"
+    # ...raw text (not a digit-mangled guess) when unparseable
+    assert full_phone_number("not-a-phone 555 0100") == "not-a-phone 555 0100"
+    assert full_phone_number(None) == "" and full_phone_number("") == ""
+    # email: trimmed as registered, NOT lowercased to the hash's form
+    assert full_email_address("  Attacker@Drop.Example ") == "Attacker@Drop.Example"
+    assert full_email_address(None) == ""
+
+
+# ---------------------------------------------------------------------------
 # The write path: nodeColor rides on the GraphNode wrapper
 # ---------------------------------------------------------------------------
 class RecordingGraph:

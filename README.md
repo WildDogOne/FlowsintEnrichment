@@ -12,7 +12,7 @@ rebuild on every upstream bump — never fork upstream.
 
 ```bash
 make dev-setup   # venv + upstream 1.2.14 packages editable (cloned to .upstream/)
-make test        # 340 tests, fully offline (client + graph service mocked)
+make test        # 347 tests, fully offline (client + graph service mocked)
 make image IMAGE=<your-registry>/flowsint-api:1.2.14-custom.1
 ```
 
@@ -45,7 +45,7 @@ make image IMAGE=<your-registry>/flowsint-api:1.2.14-custom.1
 | `username_to_signins` | `Username` (UPN/AccountName) | `Ip`/`Application`/`UserAgent` nodes + `ROAMED_FROM`/`SIGNED_IN_VIA`/`TRIED_LOGON`/`USES_UA` | two aggregated queries per account (`IdentityLogonEvents` by IP×app×success/fail + `CloudAppEvents` by User-Agent) — the Token-Replay graph in one click; enricher never writes `ATTACKED` (attribution is a human call) |
 | `*_to_xdr_case` (5: `ip_`, `file_`, `domain_`, `website_`, `username_`) | `Ip` / `File` / `Domain` / `Website` / `Username` | `Alert` + `Case` nodes via `DETECTED_IN` / `PART_OF_CASE`, severity color-coded; alerts carry title/severity/MITRE/threat family | ONE `alerts_v2` window per scan (newest-first `$skip` paging), per-type evidence matchers in Python (hash-first for files, subdomain rule for domains, bare-name guard for accounts) |
 | `username_to_reset_evidence` | `Username` (UPN or `fqdn\user`; bare `DOMAIN\user` reported unresolvable) | the SAME username node: Entra facts as properties — force-change flag, last admin/SSPR password reset + initiator, session revocations, `reset_method`, MFA inventory incl. phone country codes; explicit validated negatives | three Entra Graph calls per account (user by UPN, `signInActivity` by object Guid — UPN key 400s, `directoryAudits` target-guid filtered); facts as node PROPERTIES only, never colors/judgement |
-| `username_to_mfa_methods` | `Username` (UPN or `fqdn\user`) | one `MfaMethod` node per registered method + `HAS_MFA`, **color-coded by registration age** (red ≤7 d, orange ≤14 d, green older, grey = no date reported), each carrying its own `registered_at`/`age_days`/`last_used_at`; plus the aggregate MFA inventory and registration/unregistration lifecycle events with initiator IPs on the account node | methods endpoint + lifecycle pre-filtered `directoryAudits` per account; inventory parsing shared with `username_to_reset_evidence` (`custom/entra/mfa_facts.py`) so overlapping props never drift; `red_days`/`orange_days` are launch params |
+| `username_to_mfa_methods` | `Username` (UPN or `fqdn\user`) | one `MfaMethod` node per registered method + `HAS_MFA`, **color-coded by registration age** (red ≤7 d, orange ≤14 d, green older, grey = no date reported), each carrying its own `registered_at`/`age_days`/`last_used_at`; plus the aggregate MFA inventory and registration/unregistration lifecycle events with initiator IPs on the account node | methods endpoint + lifecycle pre-filtered `directoryAudits` per account; inventory parsing shared with `username_to_reset_evidence` (`custom/entra/mfa_facts.py`) so overlapping props never drift; `red_days`/`orange_days` are launch params; `sms_cleartext`/`email_cleartext` PII opt-in toggles (default **off** = masked/#hash only) write full numbers/addresses onto the method nodes |
 | `username_to_domain` | `Username` (UPN only — `jsmith@sub.contoso.com`) | one `Domain` node + `HAS_DOMAIN` (full right-hand side kept, subdomains not reduced; `domain_to_root_domain` does that) | purely local string split at the LAST `@` — no external calls; bare usernames (`jsmith`, `CORP\jsmith`) and invalid domain parts (`jsmith@localhost`) get an explicit graph message, never a fake node |
 
 ### Params & traps
@@ -79,7 +79,10 @@ Traps that bite graph users (details in the cited docstrings):
   lifecycle properties tell that story). Method `nodeProperties` are
   MERGE-additive: an attribute Entra stops returning keeps its last observed
   value — only the color is recomputed every run
-  (`custom/entra/mfa_method_type.py`).
+  (`custom/entra/mfa_method_type.py`). That additivity is a trap for the
+  `sms_cleartext`/`email_cleartext` PII toggles: once cleartext was written,
+  later obfuscated runs do NOT erase it — the toggle controls writing, never
+  deleting (removal is a manual property edit).
 - `cve`, `application`, `useragent`, `alert`, `case` are **code-defined entity types**
   shadowing old UI/DB custom types: deploy the image with the code registration
   **before** archiving the DB rows, picker/context-menu patches bridge the window —

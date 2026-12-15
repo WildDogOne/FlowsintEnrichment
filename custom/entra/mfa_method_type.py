@@ -39,7 +39,12 @@ country code (the foreign-code-on-a-CH-account signal stays visible). Since
 look like "+41 7********", and an email method had NO detail at all — shared
 numbers/addresses across accounts were invisible. Owner accepted the known
 caveat (unsalted hashes are brute-forceable — pseudonymised, not encrypted,
-PII).
+PII). Since 15.12 the enricher offers two launch-form PII opt-ins
+(sms_cleartext/email_cleartext, both default OFF): when on, the FULL number/
+address is written to the node as phone_cleartext/email_cleartext. Labels and
+the #hash tags are UNAFFECTED — nodeLabel stays toggle-independent, so the
+MERGE key never changes with the toggle. Password fields and TOTP secrets
+have no cleartext toggle, ever.
 
 MERGE semantics to know before reading a graph: `nodeProperties` are written
 with exclude_unset onto `SET n += props`, so method facts are ADDITIVE across
@@ -61,6 +66,8 @@ from flowsint_types.registry import flowsint_type
 from .mfa_facts import (
     clean_iso,
     email_hash,
+    full_email_address,
+    full_phone_number,
     mask_phone_number,
     mfa_methods,
     method_short_name,
@@ -96,7 +103,9 @@ MFA_NODE_ICON = "ScanFace"
 
 # Graph field -> MfaMethod field for the non-identifying method attributes.
 # Anything not listed here is deliberately not stored (PII: phoneNumber,
-# emailAddress, secretKey, password — see the module docstring).
+# emailAddress, secretKey, password — see the module docstring; phoneNumber
+# and emailAddress only ever enter via the explicit cleartext toggles in
+# build_method_records, never via this table).
 PLAIN_FIELDS = (
     ("displayName", "display_name"),
     ("deviceTag", "device_tag"),
@@ -154,11 +163,21 @@ def registration_color(
     return REGISTRATION_COLORS[registration_bucket(elapsed, red_days, orange_days)]
 
 
-def build_method_records(methods: List[Dict[str, Any]], now: Optional[datetime] = None) -> List["MfaMethod"]:
+def build_method_records(
+    methods: List[Dict[str, Any]],
+    now: Optional[datetime] = None,
+    sms_cleartext: bool = False,
+    email_cleartext: bool = False,
+) -> List["MfaMethod"]:
     """One MfaMethod per non-password method, privacy-filtered at the source.
 
     `now` is injectable so the age property stays testable; it is the scan
-    instant, and the age is therefore explicitly an at-scan value."""
+    instant, and the age is therefore explicitly an at-scan value.
+    `sms_cleartext`/`email_cleartext` are the launch-form PII opt-ins
+    (owner amendment 15.12, default False): when on, the full registered
+    number/address is written as phone_cleartext/email_cleartext. The
+    nodeLabel NEVER contains cleartext — the masked detail and the #hash
+    tag keep the MERGE key identical whether or not the toggles are on."""
     records: List[MfaMethod] = []
     for method in mfa_methods(methods):
         data: Dict[str, Any] = {"method_type": method_short_name(method), "source": "Entra ID"}
@@ -190,6 +209,13 @@ def build_method_records(methods: List[Dict[str, Any]], now: Optional[datetime] 
             data["phone_hash"] = tag
         if (etag := email_hash(method.get("emailAddress"))):
             data["email_hash"] = etag
+        # Opt-in PII (launch toggles, default off): the masked/hashed views
+        # above are ALWAYS written; cleartext only rides on top when the
+        # analyst asked for it. Never label-relevant (see build_method_records).
+        if sms_cleartext and (full := full_phone_number(method.get("phoneNumber"))):
+            data["phone_cleartext"] = full
+        if email_cleartext and (addr := full_email_address(method.get("emailAddress"))):
+            data["email_cleartext"] = addr
 
         records.append(MfaMethod(**data))
     return records
@@ -289,6 +315,20 @@ class MfaMethod(FlowsintType):
         "never stored; see custom/entra/mfa_facts.email_hash)",
         title="Email (hash)",
     )
+    phone_cleartext: Optional[str] = Field(
+        None,
+        description="FULL registered number (E.164) — ONLY written when the "
+        "sms_cleartext launch toggle is on (PII opt-in, owner rule 15.12); "
+        "MERGE-additive, so it persists on the node through later obfuscated runs",
+        title="Phone (cleartext)",
+    )
+    email_cleartext: Optional[str] = Field(
+        None,
+        description="FULL registered address — ONLY written when the email_cleartext "
+        "launch toggle is on (PII opt-in, 15.12); MERGE-additive, so it persists "
+        "on the node through later obfuscated runs",
+        title="Email (cleartext)",
+    )
     sms_signin_state: Optional[str] = Field(
         None, description="smsSignInState — phone methods only", title="SMS Sign-in State"
     )
@@ -330,7 +370,8 @@ class MfaMethod(FlowsintType):
     @property
     def detail(self) -> str:
         """Most specific NON-PII descriptor the method type offers — never a
-        phone number or email address, only the masked view."""
+        phone number or email address, only the masked view, EVEN when the
+        cleartext toggles are on (that keeps nodeLabel toggle-independent)."""
         if self.display_name:
             return self.display_name.strip()
         phone = " ".join(part for part in (self.phone_type, self.phone_masked) if part)

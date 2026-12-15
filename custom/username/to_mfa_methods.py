@@ -50,8 +50,13 @@ custom/entra/client.py):
       mfa_fido2_newest_created, mfa_passkey_types, mfa_phone_types,
       mfa_sms_signin_state, mfa_phone_country_codes, mfa_phone_masked,
       mfa_authenticator_devices (displayName + deviceTag only).
-      PRIVACY (owner rule 12.12 refined): full phone numbers, email
-      addresses and password-method fields are NEVER stored; E.164 country
+      PRIVACY (owner rule 12.12 refined, amended 15.12): full phone numbers
+      and email addresses are NOT stored unless the `sms_cleartext` /
+      `email_cleartext` launch toggles are on (both default OFF — the
+      cleartext then lands on the METHOD nodes as phone_cleartext/
+      email_cleartext, never in labels, and persists through later
+      obfuscated runs); password-method fields and TOTP secrets are NEVER
+      stored, no toggle exists. E.164 country
       codes stay visible (foreign code on a domestic account = SIM signal):
       mfa_phone_country_codes ("+41,+49"), mfa_phone_masked
       ("+49 1**********"). Since 14.12 the METHOD NODES additionally carry a
@@ -64,6 +69,7 @@ custom/entra/client.py):
       last_used_at, display_name/device_tag,
       phone_type/phone_country_code/phone_masked/phone_hash/
       email_hash/sms_signin_state,
+      phone_cleartext/email_cleartext (only with the cleartext toggles on),
       passkey_type/attestation_level/authenticator_model, key_strength,
       source. Re-probed 13.12: every method object carries a stable `id`;
       createdDateTime exists ONLY for password, microsoftAuthenticator, fido2
@@ -258,6 +264,39 @@ class UsernameToMfaMethodsEnricher(Enricher):
                     "description": (
                         "Method nodes colored ORANGE within this many days, GREEN beyond it. "
                         "red_days is clamped down to this value if it is larger."
+                    ),
+                },
+                {
+                    "name": "sms_cleartext",
+                    "type": "select",
+                    "required": False,
+                    "default": "false",
+                    "options": [
+                        {"value": "false", "label": "No — phone methods stay masked (+ country code, #hash tag)"},
+                        {"value": "true", "label": "Yes — write the full number as phone_cleartext on phone method nodes"},
+                    ],
+                    "description": (
+                        "PII opt-in: store the FULL registered phone number "
+                        "(E.164 when parseable, raw text otherwise) on the "
+                        "phone method nodes. Default obfuscated. "
+                        "Node labels never carry cleartext (the MERGE key is "
+                        "toggle-independent). Once written, cleartext PERSISTS "
+                        "on the nodes through later obfuscated runs."
+                    ),
+                },
+                {
+                    "name": "email_cleartext",
+                    "type": "select",
+                    "required": False,
+                    "default": "false",
+                    "options": [
+                        {"value": "false", "label": "No — email methods keep only the #hash correlation tag"},
+                        {"value": "true", "label": "Yes — write the full address as email_cleartext on email method nodes"},
+                    ],
+                    "description": (
+                        "PII opt-in: store the FULL registered email address on "
+                        "the email method nodes. Default obfuscated. Same "
+                        "persistence caveat as sms_cleartext."
                     ),
                 },
             ]
@@ -512,7 +551,10 @@ class UsernameToMfaMethodsEnricher(Enricher):
         methods = state.get("methods")
         if methods is None:
             return
-        records = build_method_records(methods)
+        sms_clear, email_clear = self._cleartext_flags()
+        records = build_method_records(
+            methods, sms_cleartext=sms_clear, email_cleartext=email_clear
+        )
         if not records:
             self.log_graph_message(
                 f"No MFA methods on '{username.value}' — Entra reports no non-password "
@@ -556,6 +598,35 @@ class UsernameToMfaMethodsEnricher(Enricher):
                 f"Entra authentication/methods response for '{username.value}' was cut at "
                 "100 entries — the method set above is a lower bound, not the full inventory."
             )
+        if sms_clear or email_clear:
+            # PII audit trail: say ON THE RECORD that cleartext was written,
+            # and that later obfuscated runs do not erase it (MERGE-additive
+            # properties — the toggle controls writing, never deleting).
+            what = " and ".join(
+                part
+                for part in (
+                    "full phone numbers (phone_cleartext)" if sms_clear else None,
+                    "full email addresses (email_cleartext)" if email_clear else None,
+                )
+                if part
+            )
+            self.log_graph_message(
+                f"Cleartext toggle ON for '{username.value}': {what} written to the "
+                "method nodes — PII, and it persists on those nodes even after "
+                "later runs with the toggle off."
+            )
+
+    def _cleartext_flags(self):
+        """(sms_cleartext, email_cleartext) launch toggles — both default OFF
+        (obfuscated, owner rule). The form submits strings, so only explicit
+        yes-values enable cleartext; anything else (junk, empty, missing)
+        stays obfuscated — fail-safe towards privacy."""
+
+        def on(name: str) -> bool:
+            raw = str(self.params.get(name, "false")).strip().lower()
+            return raw in ("true", "1", "yes", "on")
+
+        return on("sms_cleartext"), on("email_cleartext")
 
     def _color_thresholds(self):
         """(red_days, orange_days) from the launch form, red never above orange."""

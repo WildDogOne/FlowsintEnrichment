@@ -276,6 +276,14 @@ def test_metadata():
     assert UsernameToMfaMethodsEnricher.output_schema()["type"] == "Username"
     assert "red_days" in {p["name"] for p in UsernameToMfaMethodsEnricher.get_params_schema()}
     assert "orange_days" in {p["name"] for p in UsernameToMfaMethodsEnricher.get_params_schema()}
+    cleartext = {
+        p["name"]: p
+        for p in UsernameToMfaMethodsEnricher.get_params_schema()
+        if p["name"] in ("sms_cleartext", "email_cleartext")
+    }
+    assert set(cleartext) == {"sms_cleartext", "email_cleartext"}
+    # both toggles DEFAULT to obfuscated
+    assert all(p["default"] == "false" for p in cleartext.values())
 
 
 # ---------------------------------------------------------------------------
@@ -367,6 +375,75 @@ async def test_privacy_method_nodes_carry_no_numbers_addresses_or_secrets(monkey
     phones = [n.nodeProperties for n in _method_nodes(graph) if n.nodeProperties.phone_masked]
     assert {p.phone_masked for p in phones} == {"+49 1*********", "+1 2*********"}
     assert {p.phone_country_code for p in phones} == {"+49", "+1"}
+
+
+# ---------------------------------------------------------------------------
+# Cleartext PII toggles (owner amendment 15.12) — default obfuscated
+# ---------------------------------------------------------------------------
+def _node_blob(graph) -> str:
+    return repr([(n.nodeLabel, n.nodeProperties.model_dump()) for n in _method_nodes(graph)])
+
+
+@pytest.mark.asyncio
+async def test_cleartext_toggle_junk_values_stay_obfuscated(monkeypatch):
+    """Fail-safe towards privacy: only explicit yes-values flip the toggle;
+    junk, empty or missing params keep the masked/hashed views only."""
+    _, logged, graph = await _run(
+        monkeypatch, FakeClient(), sms_cleartext="maybe", email_cleartext=""
+    )
+    blob = _node_blob(graph)
+    for leak in ("+491705550100", "+12015550100", "attacker@drop.example"):
+        assert leak not in blob
+    assert not any("Cleartext toggle ON" in m for m in logged)
+
+
+@pytest.mark.asyncio
+async def test_sms_cleartext_toggle_writes_full_numbers_only(monkeypatch):
+    _, logged, graph = await _run(monkeypatch, FakeClient(), sms_cleartext="true")
+    phones = [
+        n.nodeProperties
+        for n in _method_nodes(graph)
+        if n.nodeProperties.method_type == "phone"
+    ]
+    assert {p.phone_cleartext for p in phones} == {"+491705550100", "+12015550100"}
+    # email stays obfuscated...
+    assert all(n.nodeProperties.email_cleartext is None for n in _method_nodes(graph))
+    assert "attacker@drop.example" not in _node_blob(graph)
+    # ...and labels NEVER carry cleartext (toggle-independent MERGE key)
+    assert all("+491705550100" not in n.nodeLabel for n in _method_nodes(graph))
+    # PII audit trail in the graph log
+    assert any("Cleartext toggle ON" in m and "phone_cleartext" in m for m in logged)
+
+
+@pytest.mark.asyncio
+async def test_email_cleartext_toggle_writes_address_only(monkeypatch):
+    _, logged, graph = await _run(monkeypatch, FakeClient(), email_cleartext="yes")
+    email = [
+        n.nodeProperties
+        for n in _method_nodes(graph)
+        if n.nodeProperties.method_type == "email"
+    ][0]
+    assert email.email_cleartext == "attacker@drop.example"
+    blob = _node_blob(graph)
+    # phone stays obfuscated; password + TOTP secrets have no toggle, ever
+    for leak in ("+491705550100", "+12015550100", "secret-never-stored",
+                 "TOTPSECRETNEVERSTORED"):
+        assert leak not in blob
+    assert all("attacker@drop.example" not in n.nodeLabel for n in _method_nodes(graph))
+    assert any("Cleartext toggle ON" in m and "email_cleartext" in m for m in logged)
+
+
+@pytest.mark.asyncio
+async def test_cleartext_labels_are_identical_to_obfuscated_runs(monkeypatch):
+    """Same accounts, toggles flipped: identical nodeLabels — the cleartext
+    rides on properties only, so re-runs merge into the SAME nodes."""
+    _, _, graph_off = await _run(monkeypatch, FakeClient())
+    _, _, graph_on = await _run(
+        monkeypatch, FakeClient(), sms_cleartext="true", email_cleartext="true"
+    )
+    assert sorted(n.nodeLabel for n in _method_nodes(graph_off)) == sorted(
+        n.nodeLabel for n in _method_nodes(graph_on)
+    )
 
 
 # ---------------------------------------------------------------------------
