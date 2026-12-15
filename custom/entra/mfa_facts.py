@@ -155,10 +155,11 @@ def full_phone_number(raw: Any) -> str:
     when parseable, the raw text as registered otherwise ("" when absent).
 
     Opt-in PII only (owner amendment 15.12): the enricher calls this ONLY
-    when the sms_cleartext launch toggle is on. Consequence of MERGE-
-    additive properties: once a cleartext number is on a node, later
-    obfuscated runs do NOT remove it — the toggle controls WRITING, not
-    erasing."""
+    when the sms_cleartext launch toggle is on. Consequences of the write
+    design: MERGE-additive properties mean once a cleartext number is on a
+    node, later obfuscated runs do NOT remove it; and because the value
+    also drives the nodeLabel (the MERGE key), on/off runs produce parallel
+    masked+cleartext nodes. The toggle controls WRITING, not erasing."""
     text = str(raw or "").strip()
     if not text:
         return ""

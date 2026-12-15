@@ -371,22 +371,33 @@ def test_cleartext_off_by_default_and_opt_in_per_channel():
         assert leak not in blob
 
 
-def test_cleartext_never_touches_the_label_or_the_masked_views():
-    """nodeLabel is the sketch-wide MERGE key — it must be IDENTICAL whether
-    the toggles are on or off, and the masked/hash views stay written."""
+def test_cleartext_drives_the_label_masked_view_otherwise():
+    """Owner follow-up 15.12: labels are what analysts read — with the toggle
+    on the FULL value renders in the label and the #hash tag (the masked-era
+    correlation stand-in) drops out. With the toggles off the label is the
+    masked view exactly as before, and the masked/hash PROPERTIES are written
+    either way."""
     off = build_method_records(METHODS)
     on = build_method_records(METHODS, sms_cleartext=True, email_cleartext=True)
-    labels_off = sorted(r.nodeLabel for r in off)
-    labels_on = sorted(r.nodeLabel for r in on)
-    assert labels_off == labels_on
+    by_id_off = {r.entra_method_id: r for r in off}
+    by_id_on = {r.entra_method_id: r for r in on}
 
-    phone = [r for r in on if r.method_type == "phone"][0]
-    assert phone.phone_cleartext == "+491705550100"  # additive, on top of...
-    assert (phone.phone_country_code, phone.phone_masked, phone.phone_hash) == (
-        "+49", "+49 1*********", phone.phone_hash,
-    )
-    assert f"#{phone.phone_hash}" in phone.nodeLabel
-    assert "+491705550100" not in phone.nodeLabel
+    phone_off, phone_on = by_id_off["ph1"], by_id_on["ph1"]
+    email_off, email_on = by_id_off["e1"], by_id_on["e1"]
+
+    assert phone_off.nodeLabel == f"phone · mobile +49 1********* #{phone_off.phone_hash} (ph1)"
+    assert email_off.nodeLabel == f"email · #{email_off.email_hash} (e1)"
+    assert phone_on.nodeLabel == "phone · mobile +491705550100 (ph1)"  # no tag
+    assert email_on.nodeLabel == "email · attacker@drop.example (e1)"  # no tag
+
+    # the label is the MERGE key: on/off are DIFFERENT nodes by design
+    # (parallel variants, nothing deleted — README trap)
+    assert phone_on.nodeLabel != phone_off.nodeLabel
+
+    # masked/hash properties stay written even on cleartext runs
+    assert (phone_on.phone_country_code, phone_on.phone_masked) == ("+49", "+49 1*********")
+    assert phone_on.phone_hash == phone_off.phone_hash
+    assert email_on.email_hash == email_off.email_hash
 
 
 def test_full_phone_number_and_email_views():

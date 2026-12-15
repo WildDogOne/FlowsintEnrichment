@@ -54,8 +54,11 @@ custom/entra/client.py):
       and email addresses are NOT stored unless the `sms_cleartext` /
       `email_cleartext` launch toggles are on (both default OFF — the
       cleartext then lands on the METHOD nodes as phone_cleartext/
-      email_cleartext, never in labels, and persists through later
-      obfuscated runs); password-method fields and TOTP secrets are NEVER
+      email_cleartext AND drives their labels; nodeLabel is the MERGE key,
+      so toggling produces parallel masked+cleartext nodes and nothing is
+      ever deleted; with a toggle on, the age-alert graph messages embed
+      nodeLabel and therefore carry the cleartext too); password-method
+      fields and TOTP secrets are NEVER
       stored, no toggle exists. E.164 country
       codes stay visible (foreign code on a domestic account = SIM signal):
       mfa_phone_country_codes ("+41,+49"), mfa_phone_masked
@@ -276,12 +279,15 @@ class UsernameToMfaMethodsEnricher(Enricher):
                         {"value": "true", "label": "Yes — write the full number as phone_cleartext on phone method nodes"},
                     ],
                     "description": (
-                        "PII opt-in: store the FULL registered phone number "
-                        "(E.164 when parseable, raw text otherwise) on the "
-                        "phone method nodes. Default obfuscated. "
-                        "Node labels never carry cleartext (the MERGE key is "
-                        "toggle-independent). Once written, cleartext PERSISTS "
-                        "on the nodes through later obfuscated runs."
+                        "PII opt-in: write the FULL registered phone number "
+                        "(E.164 when parseable, raw text otherwise) as "
+                        "phone_cleartext on phone method nodes AND render it "
+                        "in the node label. Default obfuscated (masked view + "
+                        "#hash tag). NOTE: the label is the MERGE key — "
+                        "flipping this toggle later creates a parallel "
+                        "masked node; neither variant is ever deleted. "
+                        "Cleartext also persists on properties through "
+                        "obfuscated runs."
                     ),
                 },
                 {
@@ -294,9 +300,11 @@ class UsernameToMfaMethodsEnricher(Enricher):
                         {"value": "true", "label": "Yes — write the full address as email_cleartext on email method nodes"},
                     ],
                     "description": (
-                        "PII opt-in: store the FULL registered email address on "
-                        "the email method nodes. Default obfuscated. Same "
-                        "persistence caveat as sms_cleartext."
+                        "PII opt-in: write the FULL registered email address "
+                        "as email_cleartext on email method nodes AND render "
+                        "it in the node label. Default obfuscated (#hash tag "
+                        "only). Same label-variant and persistence caveats "
+                        "as sms_cleartext."
                     ),
                 },
             ]
@@ -612,8 +620,10 @@ class UsernameToMfaMethodsEnricher(Enricher):
             )
             self.log_graph_message(
                 f"Cleartext toggle ON for '{username.value}': {what} written to the "
-                "method nodes — PII, and it persists on those nodes even after "
-                "later runs with the toggle off."
+                "method nodes AND their labels — PII; labels become "
+                "toggle-dependent (a later obfuscated run adds parallel "
+                "masked nodes, nothing is deleted), and the properties "
+                "persist through later runs with the toggle off."
             )
 
     def _cleartext_flags(self):

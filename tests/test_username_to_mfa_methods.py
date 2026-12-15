@@ -406,11 +406,23 @@ async def test_sms_cleartext_toggle_writes_full_numbers_only(monkeypatch):
         if n.nodeProperties.method_type == "phone"
     ]
     assert {p.phone_cleartext for p in phones} == {"+491705550100", "+12015550100"}
-    # email stays obfuscated...
+    # the number renders IN THE LABEL (what analysts read); the #hash tag
+    # drops out there — it only stands in for correlation masking hides
+    labels = {n.nodeLabel for n in _method_nodes(graph)}
+    assert any("+491705550100" in l for l in labels)
+    assert all("#" not in l.split(" (")[0] for l in labels if "phone" in l)
+    # email stays obfuscated (its toggle is off)...
     assert all(n.nodeProperties.email_cleartext is None for n in _method_nodes(graph))
     assert "attacker@drop.example" not in _node_blob(graph)
-    # ...and labels NEVER carry cleartext (toggle-independent MERGE key)
-    assert all("+491705550100" not in n.nodeLabel for n in _method_nodes(graph))
+    # ...and BOTH phone labels carry their full number (the toggle is per
+    # channel, not per node), tag-free
+    assert any("office +12015550100 (ph2)" in l for l in labels)
+    # ...while the email label keeps the masked+tag form EXACTLY (the
+    # mixed-channel contract)
+    email_labels = [
+        n.nodeLabel for n in _method_nodes(graph) if n.nodeProperties.method_type == "email"
+    ]
+    assert len(email_labels) == 1 and email_labels[0].startswith("email · #")
     # PII audit trail in the graph log
     assert any("Cleartext toggle ON" in m and "phone_cleartext" in m for m in logged)
 
@@ -424,26 +436,33 @@ async def test_email_cleartext_toggle_writes_address_only(monkeypatch):
         if n.nodeProperties.method_type == "email"
     ][0]
     assert email.email_cleartext == "attacker@drop.example"
+    assert "email · attacker@drop.example (e1)" in {
+        n.nodeLabel for n in _method_nodes(graph)
+    }  # exact: cleartext detail AND no #hash tag
     blob = _node_blob(graph)
     # phone stays obfuscated; password + TOTP secrets have no toggle, ever
     for leak in ("+491705550100", "+12015550100", "secret-never-stored",
                  "TOTPSECRETNEVERSTORED"):
         assert leak not in blob
-    assert all("attacker@drop.example" not in n.nodeLabel for n in _method_nodes(graph))
     assert any("Cleartext toggle ON" in m and "email_cleartext" in m for m in logged)
 
 
 @pytest.mark.asyncio
-async def test_cleartext_labels_are_identical_to_obfuscated_runs(monkeypatch):
-    """Same accounts, toggles flipped: identical nodeLabels — the cleartext
-    rides on properties only, so re-runs merge into the SAME nodes."""
+async def test_cleartext_labels_are_toggle_variants(monkeypatch):
+    """nodeLabel IS the MERGE key, so on/off produce PARALLEL nodes by
+    design (the documented trap) — but each variant is stable across runs,
+    which is what makes re-scans idempotent."""
     _, _, graph_off = await _run(monkeypatch, FakeClient())
-    _, _, graph_on = await _run(
+    _, _, graph_on1 = await _run(
         monkeypatch, FakeClient(), sms_cleartext="true", email_cleartext="true"
     )
-    assert sorted(n.nodeLabel for n in _method_nodes(graph_off)) == sorted(
-        n.nodeLabel for n in _method_nodes(graph_on)
+    _, _, graph_on2 = await _run(
+        monkeypatch, FakeClient(), sms_cleartext="true", email_cleartext="true"
     )
+    labels_off = sorted(n.nodeLabel for n in _method_nodes(graph_off))
+    labels_on = sorted(n.nodeLabel for n in _method_nodes(graph_on1))
+    assert labels_off != labels_on  # parallel variants (documented trap)
+    assert labels_on == sorted(n.nodeLabel for n in _method_nodes(graph_on2))
 
 
 # ---------------------------------------------------------------------------
@@ -480,9 +499,11 @@ async def test_one_method_node_per_method_plus_has_mfa_edge(monkeypatch):
 async def test_method_node_labels_carry_detail_and_the_entra_method_id(monkeypatch):
     """nodeLabel is the sketch-wide MERGE key — the Entra method id is what
     keeps two accounts' identically-named devices apart (custom/entra/
-    mfa_method_type.py), and the detail part never contains PII — phone and
-    email methods carry the #phone_hash/#email_hash correlation tags
-    instead (14.12)."""
+    mfa_method_type.py); at the DEFAULT obfuscated setting the detail part
+    is never PII — phone and email methods carry the #phone_hash/#email_hash
+    correlation tags instead (14.12). (With the cleartext toggles on the
+    detail IS the full number/address and the tag drops — see the cleartext
+    tests.)"""
     from flowsint_enrichers.custom.entra.mfa_facts import email_hash, phone_hash
 
     _, _, graph = await _run(monkeypatch, FakeClient())

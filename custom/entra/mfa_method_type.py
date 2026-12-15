@@ -41,10 +41,15 @@ numbers/addresses across accounts were invisible. Owner accepted the known
 caveat (unsalted hashes are brute-forceable — pseudonymised, not encrypted,
 PII). Since 15.12 the enricher offers two launch-form PII opt-ins
 (sms_cleartext/email_cleartext, both default OFF): when on, the FULL number/
-address is written to the node as phone_cleartext/email_cleartext. Labels and
-the #hash tags are UNAFFECTED — nodeLabel stays toggle-independent, so the
-MERGE key never changes with the toggle. Password fields and TOTP secrets
-have no cleartext toggle, ever.
+address is written to the node as phone_cleartext/email_cleartext AND
+rendered IN THE LABEL (owner follow-up 15.12: the label is what analysts
+actually look at; properties are details) — and the #hash tag drops from
+the label, since its whole purpose was restoring correlation that masking
+hid. Consequence: nodeLabel is NOT toggle-independent — the same Entra
+method scanned with the toggle on and with it off produces TWO nodes
+(masked and cleartext); the enricher never deletes the other variant
+(README trap — pick one convention per sketch, clean up manually).
+Password fields and TOTP secrets have no cleartext toggle, ever.
 
 MERGE semantics to know before reading a graph: `nodeProperties` are written
 with exclude_unset onto `SET n += props`, so method facts are ADDITIVE across
@@ -175,9 +180,11 @@ def build_method_records(
     instant, and the age is therefore explicitly an at-scan value.
     `sms_cleartext`/`email_cleartext` are the launch-form PII opt-ins
     (owner amendment 15.12, default False): when on, the full registered
-    number/address is written as phone_cleartext/email_cleartext. The
-    nodeLabel NEVER contains cleartext — the masked detail and the #hash
-    tag keep the MERGE key identical whether or not the toggles are on."""
+    number/address is written as phone_cleartext/email_cleartext AND drives
+    the nodeLabel (owner follow-up: labels are what analysts read). The
+    label is therefore NOT toggle-independent — the same method scanned
+    with and without the toggles yields two nodes; nothing is ever deleted
+    (README trap)."""
     records: List[MfaMethod] = []
     for method in mfa_methods(methods):
         data: Dict[str, Any] = {"method_type": method_short_name(method), "source": "Entra ID"}
@@ -211,7 +218,8 @@ def build_method_records(
             data["email_hash"] = etag
         # Opt-in PII (launch toggles, default off): the masked/hashed views
         # above are ALWAYS written; cleartext only rides on top when the
-        # analyst asked for it. Never label-relevant (see build_method_records).
+        # analyst asked for it — and then it drives the label too (see the
+        # model validator).
         if sms_cleartext and (full := full_phone_number(method.get("phoneNumber"))):
             data["phone_cleartext"] = full
         if email_cleartext and (addr := full_email_address(method.get("emailAddress"))):
@@ -319,14 +327,16 @@ class MfaMethod(FlowsintType):
         None,
         description="FULL registered number (E.164) — ONLY written when the "
         "sms_cleartext launch toggle is on (PII opt-in, owner rule 15.12); "
-        "MERGE-additive, so it persists on the node through later obfuscated runs",
+        "it then REPLACES the masked view in the node label. MERGE-additive, "
+        "so it persists on the node through later obfuscated runs",
         title="Phone (cleartext)",
     )
     email_cleartext: Optional[str] = Field(
         None,
-        description="FULL registered address — ONLY written when the email_cleartext "
-        "launch toggle is on (PII opt-in, 15.12); MERGE-additive, so it persists "
-        "on the node through later obfuscated runs",
+        description="FULL registered address — ONLY written when the "
+        "email_cleartext launch toggle is on (PII opt-in, 15.12); it then "
+        "becomes the node label detail. MERGE-additive, so it persists on "
+        "the node through later obfuscated runs",
         title="Email (cleartext)",
     )
     sms_signin_state: Optional[str] = Field(
@@ -353,13 +363,19 @@ class MfaMethod(FlowsintType):
     def normalize_and_label(self) -> Self:
         # "type · detail #correlation-tag (entra method id)" — the id is what
         # keeps two accounts' identically-named devices from merging into one
-        # sketch-wide node; the tag (phone/email methods, 14.12) is what makes
-        # a shared number or address VISIBLE despite masking. The tag is
-        # deterministic per value, so re-runs merge cleanly (label is the
-        # MERGE identity).
+        # sketch-wide node. The detail is the most specific view the record
+        # carries: with the cleartext toggles on it IS the full number/
+        # address (owner follow-up 15.12 — labels are what analysts read),
+        # and the #hash tag then drops out: it exists to restore correlation
+        # that masking hid, and cleartext restores it directly. With the
+        # toggles off the label is exactly the masked view as before.
         self.method_type = self.method_type.strip()
         detail = self.detail
-        tag = (self.phone_hash or self.email_hash or "").strip()
+        tag = ""
+        if self.phone_hash and not self.phone_cleartext:
+            tag = self.phone_hash.strip()
+        elif self.email_hash and not self.email_cleartext:
+            tag = self.email_hash.strip()
         if tag:
             detail = f"{detail} #{tag}" if detail else f"#{tag}"
         head = f"{self.method_type} · {detail}" if detail else self.method_type
@@ -369,14 +385,21 @@ class MfaMethod(FlowsintType):
 
     @property
     def detail(self) -> str:
-        """Most specific NON-PII descriptor the method type offers — never a
-        phone number or email address, only the masked view, EVEN when the
-        cleartext toggles are on (that keeps nodeLabel toggle-independent)."""
+        """Most specific descriptor the method record carries — the masked
+        phone view by default, the FULL number/address when the cleartext
+        fields are set (the enricher only sets them behind the opt-in
+        toggles). A displayName (device methods; Entra phone/email methods
+        report none — live-probed) wins over both, so a hand-created node
+        mixing displayName with cleartext fields shows the name, not the
+        number."""
         if self.display_name:
             return self.display_name.strip()
-        phone = " ".join(part for part in (self.phone_type, self.phone_masked) if part)
+        phone_number = self.phone_cleartext or self.phone_masked
+        phone = " ".join(part for part in (self.phone_type, phone_number) if part)
         if phone:
             return phone
+        if self.email_cleartext:
+            return self.email_cleartext.strip()
         return (self.authenticator_model or "").strip()
 
     # Upstream type contract: detect() stays False so pasted text is never
