@@ -1,3 +1,4 @@
+import re
 from unittest.mock import MagicMock
 
 import pytest
@@ -26,7 +27,11 @@ SAMPLE_ROWS = [
 
 
 class FakeClient:
-    """Stands in for MsXdrClient; records queries, replays canned rows."""
+    """Stands in for MsXdrClient; records queries, replays canned rows.
+
+    COMBINED queries (`partition by acct`) get an acct key injected from
+    the query's inline in~ target list (repeating the last target),
+    emulating the summarize-by shape."""
 
     def __init__(self, rows=None, error=None):
         self.rows = rows if rows is not None else SAMPLE_ROWS
@@ -44,6 +49,18 @@ class FakeClient:
         self.queries.append(query)
         if self.error:
             raise self.error
+        if "partition by acct" in query:
+            listed = re.search(r"in~ \(([^)]*)\)", query)
+            names = (
+                [t.strip().strip('"') for t in listed.group(1).split(",")]
+                if listed
+                else []
+            )
+            return [
+                row if row.get("acct") is not None
+                else {**row, "acct": names[min(i, len(names) - 1)] if names else ""}
+                for i, row in enumerate(self.rows)
+            ]
         return self.rows
 
 
@@ -57,6 +74,14 @@ class FakeVault:
             "XDR_CLIENT_ID": "client",
             "XDR_CLIENT_SECRET": "secret",
         }.get(key)
+
+
+@pytest.fixture(autouse=True)
+def throttle_sleeps(monkeypatch):
+    """Combined-query throttling lives in custom/xdr/batch.py — keep the
+    suite fast (the gap itself is pinned by the throttle tests)."""
+    import flowsint_enrichers.custom.xdr.batch as batch_module
+    monkeypatch.setattr(batch_module, "time", MagicMock())
 
 
 def make_enricher(**params):
@@ -136,6 +161,41 @@ def test_query_escapes_injection():
     assert '\\"' in query  # quote escaped inside the literal
 
 
+def test_combined_query_shape():
+    """Live-probed combined shape (custom/xdr/batch.py): bare-account
+    extraction via split(AccountName, '\\')[-1] (== the fallback's
+    `== target or endswith "\\target"` semantics), inline in~ list, and the
+    per-account device cap via `partition by acct`."""
+    import flowsint_enrichers.custom.username.to_devices as mod
+
+    assert mod.MAX_TARGETS_PER_QUERY == 50  # below the 64-partition cap
+    query = mod.BATCH_QUERY_TEMPLATE.format(
+        days=30, top=200, logon_filter="", targets='"asmith", "jsmith"'
+    )
+    assert query.startswith("DeviceLogonEvents")
+    assert r"extend acct = tolower(tostring(split(AccountName, '\\')[-1]))" in query
+    assert 'where acct in~ ("asmith", "jsmith")' in query
+    assert "by acct, DeviceName" in query
+    assert "partition by acct (top 200 by logons desc)" in query
+    assert "dynamic(" not in query
+    assert "AccountUpn" not in query
+
+
+def test_combined_query_injects_logon_type_filter():
+    from flowsint_enrichers.custom.username.to_devices import (
+        BATCH_QUERY_TEMPLATE,
+        LOGON_TYPE_FILTERS,
+    )
+
+    query = BATCH_QUERY_TEMPLATE.format(
+        days=7, top=10, logon_filter=LOGON_TYPE_FILTERS["interactive"],
+        targets='"jsmith"',
+    )
+    assert '| where LogonType == "Interactive"' in query
+    # filter sits BEFORE the summarize — it restricts the aggregated rows
+    assert query.index("Interactive") < query.index("summarize")
+
+
 # ---------------------------------------------------------------------------
 # scan() — client mocked, no network
 # ---------------------------------------------------------------------------
@@ -174,6 +234,51 @@ async def test_scan_survives_client_error(monkeypatch):
     assert results == []
     # None (failed query) must stay distinct from [] (genuine zero hits).
     assert enricher._logons["ghostuser"] is None
+
+
+@pytest.mark.asyncio
+async def test_combined_query_batches_accounts_and_keeps_negatives(monkeypatch):
+    """Two accounts = ONE hunting query; rows attributed by acct key; an
+    account absent from the rows is a validated negative ([])."""
+    fake = FakeClient(rows=[{**SAMPLE_ROWS[0], "acct": "jsmith"}])
+    monkeypatch.setattr(
+        "flowsint_enrichers.custom.username.to_devices.MsXdrClient", fake
+    )
+    enricher = make_enricher()
+    results = await enricher.scan(
+        [Username(value=r"CORP\jsmith"), Username(value="ghostuser")]
+    )
+    assert len(fake.queries) == 1
+    assert 'in~ ("ghostuser", "jsmith")' in fake.queries[0]
+    assert len(results) == 1  # only jsmith's row
+    assert len(enricher._logons[r"CORP\jsmith"]) == 1
+    assert enricher._logons["ghostuser"] == []
+
+
+@pytest.mark.asyncio
+async def test_failed_chunk_falls_back_per_account(monkeypatch):
+    """Combined query fails -> each bare account re-queried in the original
+    per-account shape; the FAILED-vs-negative gate survives."""
+    from flowsint_enrichers.custom.xdr.client import XdrError
+
+    class BatchFailsOnly(FakeClient):
+        def hunting_query(self, query):
+            if "partition by acct" in query:
+                self.queries.append(query)
+                raise XdrError("boom")
+            return super().hunting_query(query)
+
+    fake = BatchFailsOnly()
+    monkeypatch.setattr(
+        "flowsint_enrichers.custom.username.to_devices.MsXdrClient", fake
+    )
+    enricher = make_enricher()
+    results = await enricher.scan(
+        [Username(value="jsmith"), Username(value="asmith")]
+    )
+    assert len(fake.queries) == 3  # 1 combined + 2 fallback singles
+    assert all(q.startswith("let target") for q in fake.queries[1:])
+    assert len(results) == 4  # both accounts got the canned rows
 
 
 def test_postprocess_distinguishes_failure_from_zero_hits():

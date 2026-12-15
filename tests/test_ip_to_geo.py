@@ -63,6 +63,14 @@ class FakeVault:
         }.get(key)
 
 
+@pytest.fixture(autouse=True)
+def throttle_sleeps(monkeypatch):
+    """Combined-query throttling lives in custom/xdr/batch.py — keep the
+    suite fast (the gap itself is pinned by the throttle tests)."""
+    import flowsint_enrichers.custom.xdr.batch as batch_module
+    monkeypatch.setattr(batch_module, "time", MagicMock())
+
+
 def make_enricher(graph=None, **params):
     return IpToGeoEnricher(
         sketch_id="test-sketch",
@@ -328,15 +336,16 @@ async def test_failed_queries_stay_throttled(monkeypatch):
     not be skipped on the error path (sibling contract). All-error run:
     1 combined + 2 fallback singles = 3 queries, 2 gaps."""
     import flowsint_enrichers.custom.ip.to_geo as mod
+    import flowsint_enrichers.custom.xdr.batch as batch_module
     from flowsint_enrichers.custom.xdr.client import XdrError
 
     sleeps = []
-    monkeypatch.setattr(mod, "time", SimpleNamespace(sleep=sleeps.append))
+    monkeypatch.setattr(batch_module, "time", SimpleNamespace(sleep=sleeps.append))
     fake = FakeClient(error=XdrError("boom"))
     monkeypatch.setattr(mod, "MsXdrClient", fake)
     await make_enricher().scan([Ip(address="1.1.1.1"), Ip(address="2.2.2.2")])
     assert len(fake.queries) == 3
-    assert sleeps == [mod.MIN_QUERY_INTERVAL_SECONDS] * 2  # gap before queries 2+3
+    assert sleeps == [batch_module.MIN_QUERY_INTERVAL_SECONDS] * 2  # gap before queries 2+3
 
 
 # ---------------------------------------------------------------------------

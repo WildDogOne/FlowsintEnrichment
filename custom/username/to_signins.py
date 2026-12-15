@@ -15,8 +15,13 @@ with the identity-wave edge vocabulary from the graph conventions:
 (custom/application/, custom/useragent/) shadowing the old UI custom types —
 which is what makes inverse enrichers (useragent_to_users) possible later.
 
-Two aggregated queries per account (throttled): IdentityLogonEvents grouped
-by (IPAddress, Application, failed-flag), CloudAppEvents grouped by UserAgent.
+Two aggregated queries per COMBINED chunk of accounts: IdentityLogonEvents
+grouped by (acct, IPAddress, Application, failed-flag), CloudAppEvents
+grouped by (acct, UserAgent) — `partition by acct` keeps the per-account row
+caps (design pattern + live-probed shape constraints: custom/xdr/batch.py;
+the split(AccountName,'\\')[-1] / split(AccountId,"@")[0] bare extractions
+match the fallback queries' semantics exactly). A failed chunk query falls
+back to the per-account shape for exactly that chunk.
 Tenant schema facts, verified live:
 - IdentityLogonEvents has NO `Account`/`UserAgent`/`ResultType` columns —
   account is `AccountName`/`AccountUpn`, failures are flagged by a non-empty
@@ -29,7 +34,6 @@ Tenant schema facts, verified live:
 - Graph hunting rejects word-form operators (`eq` -> 400).
 """
 
-import time
 from typing import Any, Dict, List, Optional
 
 from flowsint_core.core.enricher_base import Enricher
@@ -42,7 +46,8 @@ from pydantic import ValidationError
 from ..application.application_type import Application
 from ..username.to_devices import UsernameToDevicesEnricher
 from ..useragent.useragent_type import UserAgent
-from ..xdr.client import MsXdrClient, XdrError, kql_str
+from ..xdr.batch import run_chunked_queries
+from ..xdr.client import MsXdrClient, kql_str
 from ..xdr.params import xdr_params
 from ..xdr.vault import (
     missing_vault_keys,
@@ -52,8 +57,9 @@ from ..xdr.vault import (
 
 # Defender advanced hunting retention.
 MAX_RETENTION_DAYS = 30
-# Two queries per account — stay well below the ~45 hunting calls/min limit.
-MIN_QUERY_INTERVAL_SECONDS = 1.5
+# Bare usernames per COMBINED hunting query (`partition by` hard-caps at 64
+# distinct partition keys, live-probed — 50 keeps the margin).
+MAX_TARGETS_PER_QUERY = 50
 
 IDENTITY_QUERY_TEMPLATE = r"""IdentityLogonEvents
 | where Timestamp > ago({days}d)
@@ -69,6 +75,25 @@ CLOUDAPP_QUERY_TEMPLATE = r"""CloudAppEvents
 | summarize events=count(), first_seen=min(Timestamp), last_seen=max(Timestamp), countries=make_set(CountryCode, 3), isps=make_set(ISP, 2), ips=make_set(IPAddress, 10) by UserAgent
 | top {top} by events desc
 | project UserAgent, events, first_seen, last_seen, countries, isps, ips"""
+
+# Combined shapes (live-probed 15.12). Accounts ABSENT from the rows are the
+# validated negatives for that query.
+IDENTITY_BATCH_QUERY_TEMPLATE = r"""IdentityLogonEvents
+| where Timestamp > ago({days}d)
+| extend acct = tolower(tostring(split(AccountName, '\\')[-1]))
+| where acct in~ ({targets})
+| extend failed = isnotempty(FailureReason)
+| summarize logons=count(), first_seen=min(Timestamp), last_seen=max(Timestamp), reasons=make_set(FailureReason, 3), locations=make_set(Location, 4), isps=make_set(ISP, 2) by acct, IPAddress, Application, failed
+| partition by acct (top {top} by logons desc)
+| project acct, IPAddress, Application, failed, logons, first_seen, last_seen, reasons, locations, isps"""
+
+CLOUDAPP_BATCH_QUERY_TEMPLATE = r"""CloudAppEvents
+| where Timestamp > ago({days}d)
+| extend acct = tolower(tostring(split(AccountId, "@")[0]))
+| where acct in~ ({targets})
+| summarize events=count(), first_seen=min(Timestamp), last_seen=max(Timestamp), countries=make_set(CountryCode, 3), isps=make_set(ISP, 2), ips=make_set(IPAddress, 10) by acct, UserAgent
+| partition by acct (top {top} by events desc)
+| project acct, UserAgent, events, first_seen, last_seen, countries, isps, ips"""
 
 
 @flowsint_enricher
@@ -184,13 +209,14 @@ class UsernameToSigninsEnricher(Enricher):
 
         # Dedupe by username value — same value means the same graph node
         # (nodeLabel), and the per-account dicts are value-keyed; a second
-        # copy would overwrite the first's rows.
+        # copy would overwrite the first's rows. Bare lowercase name ->
+        # values sharing it (one query target, one row set each).
         unique: Dict[str, InputType] = {}
         for username in data:
             unique.setdefault(username.value, username)
-        users = list(unique.values())
 
-        for index, username in enumerate(users):
+        targets: Dict[str, List[str]] = {}
+        for username in unique.values():
             bare = UsernameToDevicesEnricher._bare_username(username.value)
             if not bare:
                 Logger.error(
@@ -199,39 +225,57 @@ class UsernameToSigninsEnricher(Enricher):
                 )
                 self._invalid.add(username.value)
                 continue
+            targets.setdefault(bare.lower(), []).append(username.value)
 
-            queries = [
-                self._build(IDENTITY_QUERY_TEMPLATE, bare, days, top_signins),
-                self._build(CLOUDAPP_QUERY_TEMPLATE, bare, days, top_uas),
-            ]
-            for position, query in enumerate(queries):
-                try:
-                    rows = client.hunting_query(query)
-                except XdrError as e:
-                    Logger.error(
-                        self.sketch_id,
-                        {"message": f"username_to_signins: hunting query failed for '{username.value}': {e}"},
-                    )
-                    rows = None
-                if position == 0:
-                    self._signins[username.value] = rows
-                    for row in rows or []:
-                        for obj in (self._to_ip(row), self._to_application(row)):
-                            if obj:
-                                results.append(obj)
-                else:
-                    self._agents[username.value] = rows
-                    for row in rows or []:
-                        ua = self._to_useragent(row)
-                        if ua:
-                            results.append(ua)
-                # Throttle BETWEEN the two queries of one account; none after
-                # the account's last query (the inter-account sleep covers it).
-                if position == 0:
-                    time.sleep(MIN_QUERY_INTERVAL_SECONDS)
+        # Two combined-query passes: identity sign-ins, then CloudAppEvents
+        # User-Agents (each pass: ceil(N/50) hunting queries). The throttle
+        # state is SHARED across the passes — the tenant quota budget does not
+        # reset between them.
+        throttle: Dict[str, int] = {"queries_run": 0}
+        signin_rows = run_chunked_queries(
+            client,
+            self.sketch_id,
+            "username_to_signins",
+            sorted(targets),
+            MAX_TARGETS_PER_QUERY,
+            lambda chunk: IDENTITY_BATCH_QUERY_TEMPLATE.format(
+                days=days, top=top_signins,
+                targets=", ".join(kql_str(t) for t in chunk),
+            ),
+            lambda bare: self._build(IDENTITY_QUERY_TEMPLATE, bare, days, top_signins),
+            lambda row: [str(row.get("acct") or "").strip()],
+            throttle=throttle,
+        )
+        agent_rows = run_chunked_queries(
+            client,
+            self.sketch_id,
+            "username_to_signins",
+            sorted(targets),
+            MAX_TARGETS_PER_QUERY,
+            lambda chunk: CLOUDAPP_BATCH_QUERY_TEMPLATE.format(
+                days=days, top=top_uas,
+                targets=", ".join(kql_str(t) for t in chunk),
+            ),
+            lambda bare: self._build(CLOUDAPP_QUERY_TEMPLATE, bare, days, top_uas),
+            lambda row: [str(row.get("acct") or "").strip()],
+            throttle=throttle,
+        )
 
-            if index < len(users) - 1:
-                time.sleep(MIN_QUERY_INTERVAL_SECONDS)
+        for bare, values in targets.items():
+            rows = signin_rows.get(bare)
+            for value in values:
+                self._signins[value] = rows
+                for row in rows or []:
+                    for obj in (self._to_ip(row), self._to_application(row)):
+                        if obj:
+                            results.append(obj)
+            ua_rows = agent_rows.get(bare)
+            for value in values:
+                self._agents[value] = ua_rows
+                for row in ua_rows or []:
+                    ua = self._to_useragent(row)
+                    if ua:
+                        results.append(ua)
 
         return results
 

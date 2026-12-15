@@ -1,15 +1,18 @@
+import re
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
-import flowsint_enrichers.custom.username.to_signins as signins_module
+import flowsint_enrichers.custom.xdr.batch as batch_module
 
 from flowsint_enrichers import ENRICHER_REGISTRY
 from flowsint_enrichers.custom.application.application_type import Application
 from flowsint_enrichers.custom.useragent.useragent_type import UserAgent
 from flowsint_enrichers.custom.username.to_signins import (
+    CLOUDAPP_BATCH_QUERY_TEMPLATE,
     CLOUDAPP_QUERY_TEMPLATE,
+    IDENTITY_BATCH_QUERY_TEMPLATE,
     IDENTITY_QUERY_TEMPLATE,
     UsernameToSigninsEnricher,
 )
@@ -69,7 +72,10 @@ AGENT_ROWS = [
 
 
 class FakeClient:
-    """Stands in for MsXdrClient: first query = identity rows, second = UA rows."""
+    """Stands in for MsXdrClient: identity queries = identity rows, cloudapp
+    queries = UA rows. COMBINED queries (`partition by acct`) get an `acct`
+    key injected from the query's inline in~ target list, emulating the
+    summarize-by shape."""
 
     def __init__(self, identity_rows=None, agent_rows=None, error=None):
         self.identity_rows = identity_rows if identity_rows is not None else IDENTITY_ROWS
@@ -88,11 +94,20 @@ class FakeClient:
         self.queries.append(query)
         if self.error:
             raise self.error
-        return (
-            self.identity_rows
-            if "IdentityLogonEvents" in query
-            else self.agent_rows
-        )
+        rows = self.identity_rows if "IdentityLogonEvents" in query else self.agent_rows
+        if "partition by acct" in query:
+            listed = re.search(r"in~ \(([^)]*)\)", query)
+            names = (
+                [t.strip().strip('"') for t in listed.group(1).split(",")]
+                if listed
+                else []
+            )
+            rows = [
+                row if row.get("acct") is not None
+                else {**row, "acct": names[min(i, len(names) - 1)] if names else "jsmith"}
+                for i, row in enumerate(rows)
+            ]
+        return rows
 
 
 class FakeVault:
@@ -116,11 +131,11 @@ def make_enricher(graph=None, **params):
 
 @pytest.fixture(autouse=True)
 def throttle_sleeps(monkeypatch):
-    """Two throttled queries per account — keep the suite fast; tests that
-    care about throttling request this fixture and inspect the recorded
-    sleep durations."""
+    """Combined passes are throttled in custom/xdr/batch.py — keep the suite
+    fast; tests that care about throttling request this fixture and inspect
+    the recorded sleep durations."""
     sleeps: list = []
-    monkeypatch.setattr(signins_module, "time", SimpleNamespace(sleep=sleeps.append))
+    monkeypatch.setattr(batch_module, "time", SimpleNamespace(sleep=sleeps.append))
     return sleeps
 
 
@@ -194,6 +209,26 @@ def test_cloudapp_query_shape():
     assert "top 50 by events desc" in query
 
 
+def test_combined_query_shapes():
+    """The live-probed combined shapes: bare-account extraction columns,
+    inline in~ list (a let/dynamic binding 400s), and the per-account
+    `partition by acct` cap (window functions 400 on this endpoint)."""
+    identity = IDENTITY_BATCH_QUERY_TEMPLATE.format(
+        days=14, top=100, targets='"jsmith", "asmith"'
+    )
+    assert r"extend acct = tolower(tostring(split(AccountName, '\\')[-1]))" in identity
+    assert 'where acct in~ ("jsmith", "asmith")' in identity
+    assert "extend failed = isnotempty(FailureReason)" in identity
+    assert "by acct, IPAddress, Application, failed" in identity
+    assert "partition by acct (top 100 by logons desc)" in identity
+    assert "dynamic(" not in identity
+
+    cloudapp = CLOUDAPP_BATCH_QUERY_TEMPLATE.format(days=14, top=50, targets='"jsmith"')
+    assert 'extend acct = tolower(tostring(split(AccountId, "@")[0]))' in cloudapp
+    assert "by acct, UserAgent" in cloudapp
+    assert "partition by acct (top 50 by events desc)" in cloudapp
+
+
 # ---------------------------------------------------------------------------
 # scan() — client mocked, no network
 # ---------------------------------------------------------------------------
@@ -256,6 +291,31 @@ async def test_duplicate_username_queried_once(monkeypatch):
     enricher = make_enricher()
     await enricher.scan([Username(value="jsmith"), Username(value="jsmith")])
     assert len(fake.queries) == 2  # one account's two queries, not four
+
+
+@pytest.mark.asyncio
+async def test_multiple_accounts_share_combined_queries(monkeypatch):
+    """N accounts cost TWO hunting queries total (one identity + one
+    CloudAppEvents combined pass), not 2N — and all bare names appear in
+    the inline in~ lists."""
+    fake = FakeClient()
+    monkeypatch.setattr(
+        "flowsint_enrichers.custom.username.to_signins.MsXdrClient", fake
+    )
+    enricher = make_enricher()
+    await enricher.scan(
+        [Username(value=r"CORP\jsmith"), Username(value="asmith@corp.example"),
+         Username(value="bsmith")]
+    )
+    assert len(fake.queries) == 2
+    assert 'in~ ("asmith", "bsmith", "jsmith")' in fake.queries[0]
+    assert 'in~ ("asmith", "bsmith", "jsmith")' in fake.queries[1]
+    # rows are attributed by their acct key: the single UA row carries
+    # asmith, so bsmith keeps a validated negative (_dicts stay keyed by the
+    # raw input value)
+    assert enricher._signins[r"CORP\jsmith"]
+    assert enricher._agents["asmith@corp.example"]
+    assert enricher._agents["bsmith"] == []
 
 
 @pytest.mark.asyncio

@@ -22,9 +22,20 @@ Caveats baked into the query, all verified live against the tenant schema:
 - Input/output `cve` entity type is code-defined (custom/cve/cve_type.py);
   CVE ids are canonicalized to uppercase, matching what cve_to_devices
   merged onto the graph.
+
+Query economy (15.12): selected devices are queried in COMBINED chunks —
+one hunting query per MAX_TARGETS_PER_QUERY (10) device ids (design pattern
++ live-probed shape constraints: custom/xdr/batch.py; the chunk is small
+because every row carries an 800-char KB description — response size, not
+the 64-key `partition by` cap, is the limit here). The fuzzy device
+matcher works like device_to_users: superset filter, bounded `iif` key,
+Python attribution via the projected `dn`. `partition` sorts by ONE column
+(live-probed), so the KQL cap is `top + CAP_MARGIN by cvss desc` and the
+final deterministic `cvss desc, CveId asc` truncation to `max_cves` happens
+in Python. A failed chunk query falls back to the per-device shape for
+exactly that chunk.
 """
 
-import time
 from typing import Any, Dict, List, Optional
 
 from flowsint_core.core.enricher_base import Enricher
@@ -34,16 +45,24 @@ from flowsint_types.device import Device
 
 from ..cve.cve_type import Cve, create_cve_node, title_from_description
 from ..cve.to_devices import SEVERITY_RANK
-from ..xdr.client import MsXdrClient, XdrError, kql_str
+from ..xdr.batch import run_chunked_queries
+from ..xdr.client import MsXdrClient, kql_str
 from ..xdr.params import xdr_params
 from ..xdr.vault import (
     missing_vault_keys,
     missing_vault_keys_message,
     resolve_xdr_creds,
 )
+from .to_users import DeviceToUsersEnricher  # fuzzy device matcher helpers
 
-# Stay below the ~45 hunting calls/min tenant limit when scanning many devices.
-MIN_QUERY_INTERVAL_SECONDS = 1.5
+# Device ids per COMBINED hunting query: every row carries an 800-char KB
+# description, so this is a response-size budget (the 64-key partition cap
+# would allow more).
+MAX_TARGETS_PER_QUERY = 10
+# `partition by key (top N by cvss desc)` cannot tie-break on CveId
+# (multi-column sort inside partition 400s, live-probed) — overfetch a
+# margin and apply the deterministic `cvss desc, CveId asc` cap in Python.
+CAP_MARGIN = 50
 
 # Optional severity filter, applied on the raw (device, software, CVE) rows
 # BEFORE per-CVE aggregation — same roll-up semantics as cve_to_devices.
@@ -66,6 +85,19 @@ hits | join kind=leftouter (kb) on CveId
 | project CveId, sev, products, versions, kb_ids, cvss, exploit, platform, osv, vector, epss, pub, vulndesc
 | sort by cvss desc, CveId asc
 | take {top}"""
+
+# Combined shape (live-probed 15.12): rows carry `key` (bounded partition
+# key) and `dn` (telemetry device name, attributed in Python). Devices with
+# no attributed rows are the validated negatives.
+BATCH_QUERY_TEMPLATE = r"""let kb = DeviceTvmSoftwareVulnerabilitiesKB | project CveId, CvssScore, IsExploitAvailable, CvssVector, EpssScore, PublishedDate, vulndesc=substring(VulnerabilityDescription, 0, 800);
+DeviceTvmSoftwareVulnerabilities
+| extend dn = tolower(DeviceName)
+| where {match}
+| extend key = iif(dn in~ ({targets}), dn, split(dn, ".")[0])
+{severity_filter}| join kind=leftouter (kb) on CveId
+| summarize sev=make_set(VulnerabilitySeverityLevel, 5), products=make_set(SoftwareName, 10), versions=make_set(SoftwareVersion, 10), kb_ids=make_set(RecommendedSecurityUpdateId, 10), cvss=any(CvssScore), exploit=any(IsExploitAvailable), platform=any(OSPlatform), osv=any(OSVersion), vector=any(CvssVector), epss=any(EpssScore), pub=any(PublishedDate), vulndesc=any(vulndesc) by key, dn, CveId
+| partition by key (top {cap} by cvss desc)
+| project key, dn, CveId, sev, products, versions, kb_ids, cvss, exploit, platform, osv, vector, epss, pub, vulndesc"""
 
 
 @flowsint_enricher
@@ -174,7 +206,12 @@ class DeviceToCveEnricher(Enricher):
             creds["XDR_TENANT_ID"], creds["XDR_CLIENT_ID"], creds["XDR_CLIENT_SECRET"]
         )
 
-        for index, device in enumerate(data):
+        # Lowercase device ids are the query targets; _vulns stays keyed by
+        # RAW device.device_id (postprocess() looks it up) — ALL raw
+        # spellings of one target share its rows, so a case-variant
+        # duplicate selection never gets a false FAILED report.
+        targets: Dict[str, List[str]] = {}  # lowercase target -> raw ids
+        for device in data:
             device_id = str(device.device_id or "").strip().lower()
             if not device_id:
                 Logger.error(
@@ -182,26 +219,35 @@ class DeviceToCveEnricher(Enricher):
                     {"message": "device_to_cve: device node has no device_id."},
                 )
                 continue
+            targets.setdefault(device_id, []).append(device.device_id)
 
-            try:
-                rows: Optional[List[Dict[str, Any]]] = client.hunting_query(
-                    self._build_query(device_id, top, severity_filter)
-                )
-            except XdrError as e:
-                Logger.error(
-                    self.sketch_id,
-                    {"message": f"device_to_cve: hunting query failed for '{device.device_id}': {e}"},
-                )
-                rows = None
+        rows_by_target = run_chunked_queries(
+            client,
+            self.sketch_id,
+            "device_to_cve",
+            sorted(targets),  # deterministic order, reproducible queries
+            MAX_TARGETS_PER_QUERY,
+            lambda chunk: BATCH_QUERY_TEMPLATE.format(
+                targets=", ".join(kql_str(t) for t in chunk),
+                match=DeviceToUsersEnricher._build_match(chunk),
+                cap=top + CAP_MARGIN,
+                severity_filter=severity_filter,
+            ),
+            lambda device_id: self._build_query(device_id, top, severity_filter),
+            lambda row: DeviceToUsersEnricher._owners(row, targets),
+        )
 
-            self._vulns[device.device_id] = rows
-            for row in rows or []:
+        for device_id, raw_ids in targets.items():
+            rows = rows_by_target.get(device_id)
+            # _vulns keeps RAW telemetry rows, keyed by ALL raw spellings
+            # postprocess() looks up; the deterministic per-device cap
+            # (cvss desc, CveId asc) is applied wherever rows are READ.
+            for raw_id in raw_ids:
+                self._vulns[raw_id] = rows
+            for row in self._cap_cves(rows, top) or []:
                 cve = self._to_cve(row)
                 if cve:
                     results.append(cve)
-
-            if index < len(data) - 1:
-                time.sleep(MIN_QUERY_INTERVAL_SECONDS)
 
         return results
 
@@ -210,6 +256,7 @@ class DeviceToCveEnricher(Enricher):
     ) -> List[OutputType]:
         """Create Cve nodes and AFFECTS edges per searched device."""
         vulns: Dict[str, Optional[List[Dict[str, Any]]]] = getattr(self, "_vulns", {})
+        top = self._bounded_int("max_cves", default=200, low=1, high=1000)
 
         for device in input_data or []:
             rows = vulns.get(device.device_id)
@@ -231,7 +278,9 @@ class DeviceToCveEnricher(Enricher):
                 )
                 continue
 
-            for row in rows:
+            # deterministic per-device cap (the KQL partition overfetches a
+            # margin because it can only sort one column — live-probed)
+            for row in self._cap_cves(rows, top):
                 cve = self._to_cve(row)
                 if not cve:
                     continue
@@ -265,6 +314,26 @@ class DeviceToCveEnricher(Enricher):
         return QUERY_TEMPLATE.format(
             target=kql_str(device_id.lower()), top=top, severity_filter=severity_filter
         )
+
+    @staticmethod
+    def _cap_cves(
+        rows: Optional[List[Dict[str, Any]]], top: int
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Deterministic per-device cap — `cvss desc, CveId asc` (the KQL
+        partition subquery can only sort one column, live-probed; this
+        reproduces the fallback query's `sort by cvss desc, CveId asc |
+        take {top}`; null cvss sorts last, same as KQL)."""
+        if rows is None:
+            return None
+
+        def sort_key(row: Dict[str, Any]):
+            try:
+                cvss = float(row.get("cvss"))
+            except (TypeError, ValueError):
+                cvss = -1.0
+            return (-cvss, str(row.get("CveId") or ""))
+
+        return sorted(rows, key=sort_key)[:top]
 
     @staticmethod
     def _to_cve(row: Dict[str, Any]) -> Optional[Cve]:

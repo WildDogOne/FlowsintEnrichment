@@ -24,9 +24,15 @@ Caveats baked into the query, all verified live against the tenant schema:
   validated negative).
 - The IP node itself is only re-MERGEd, never stamped: geo/ISP properties
   are ip_to_geo_internal's job, not evidence from this table.
+
+Query economy (15.12): selected IPs are queried in COMBINED chunks — one
+`in~`/`partition by RemoteIP` hunting query per MAX_TARGETS_PER_QUERY (50)
+canonical addresses, not one per IP (design pattern + live-probed shape
+constraints: custom/xdr/batch.py). A failed chunk query falls back to
+per-address queries for exactly that chunk, keeping the FAILED-vs-negative
+evidence gate per-IP.
 """
 
-import time
 from ipaddress import ip_address
 from typing import Any, Dict, List, Optional
 
@@ -36,7 +42,8 @@ from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_types.device import Device
 from flowsint_types.ip import Ip
 
-from ..xdr.client import MsXdrClient, XdrError, kql_str
+from ..xdr.batch import run_chunked_queries
+from ..xdr.client import MsXdrClient, kql_str
 from ..xdr.params import xdr_params
 from ..xdr.vault import (
     missing_vault_keys,
@@ -46,9 +53,25 @@ from ..xdr.vault import (
 
 # Defender advanced hunting retention.
 MAX_RETENTION_DAYS = 30
-# Stay below the ~45 hunting calls/min tenant limit when scanning many IPs.
-MIN_QUERY_INTERVAL_SECONDS = 1.5
+# Canonical addresses per COMBINED hunting query. `partition by RemoteIP`
+# hard-caps at 64 distinct partition keys (live-probed) — 50 keeps the margin.
+MAX_TARGETS_PER_QUERY = 50
 
+# One aggregated row set PER REMOTE IP — the combined shape (N IPs, ONE
+# hunting query; live-probed 15.12): `in~` keys the filter, `partition by
+# RemoteIP (top N by contacts desc)` keeps the per-IP device cap (a global
+# top would let one noisy exit starve the other IPs out of the result and
+# fake validated negatives). Addresses ABSENT from the rows are the
+# validated negatives.
+BATCH_QUERY_TEMPLATE = r"""DeviceNetworkEvents
+| where Timestamp > ago({days}d)
+| where RemoteIP in~ ({targets})
+| summarize contacts=count(), first_seen=min(Timestamp), last_seen=max(Timestamp), ports=make_set(RemotePort, 10), protocols=make_set(Protocol, 5), accounts=make_set(InitiatingProcessAccountName, 5) by RemoteIP, DeviceName
+| partition by RemoteIP (top {top} by contacts desc)
+| project RemoteIP, DeviceName, contacts, first_seen, last_seen, ports, protocols, accounts"""
+
+# Per-address fallback row — the original shape, used only for the addresses
+# of a chunk whose combined query FAILED.
 QUERY_TEMPLATE = r"""DeviceNetworkEvents
 | where Timestamp > ago({days}d)
 | where RemoteIP == target
@@ -168,13 +191,16 @@ class IpToDevicesEnricher(Enricher):
             creds["XDR_TENANT_ID"], creds["XDR_CLIENT_ID"], creds["XDR_CLIENT_SECRET"]
         )
 
-        for index, ip in enumerate(data):
-            # Canonicalize: KQL `==` on the string column is case-sensitive
-            # and the tenant stores lowercase canonical IPs, while the Ip
-            # validator preserves any textual IPv6 form. An un-canonicalized
-            # target would match nothing and be misreported as a validated
-            # negative — the one thing the failure-vs-negative split exists
-            # to prevent.
+        # Canonicalize FIRST (same rule as ip_to_geo): KQL string comparison on
+        # the tenant's lowercase canonical forms, while the Ip validator
+        # preserves any textual IPv6 form. An un-canonicalized target would
+        # match nothing and be misreported as a validated negative — the one
+        # thing the failure-vs-negative split exists to prevent. _contacts
+        # stays keyed by the RAW input value (postprocess looks it up by
+        # ip.address), so case-variant inputs share one query target and one
+        # row set while each still gets its own edges.
+        targets: Dict[str, List[str]] = {}
+        for ip in data:
             try:
                 address = str(ip_address(str(ip.address or "").strip()))
             except ValueError:
@@ -184,26 +210,33 @@ class IpToDevicesEnricher(Enricher):
                 )
                 self._contacts[ip.address] = None
                 continue
+            targets.setdefault(address, []).append(ip.address)
 
-            try:
-                rows: Optional[List[Dict[str, Any]]] = client.hunting_query(
-                    self._build_query(address, days, top)
-                )
-            except XdrError as e:
-                Logger.error(
-                    self.sketch_id,
-                    {"message": f"ip_to_devices: hunting query failed for '{ip.address}': {e}"},
-                )
-                rows = None
+        rows_by_address = run_chunked_queries(
+            client,
+            self.sketch_id,
+            "ip_to_devices",
+            sorted(targets),  # deterministic order, reproducible queries
+            MAX_TARGETS_PER_QUERY,
+            lambda chunk: BATCH_QUERY_TEMPLATE.format(
+                days=days,
+                top=top,
+                targets=", ".join(kql_str(a) for a in chunk),
+            ),
+            lambda address: self._build_query(address, days, top),
+            # `partition by RemoteIP` keys the rows; lowered so IPv6 case
+            # drift never silently turns a hit into a negative.
+            lambda row: [str(row.get("RemoteIP") or "").strip().lower()],
+        )
 
-            self._contacts[ip.address] = rows
-            for row in rows or []:
-                device = self._to_device(row)
-                if device:
-                    results.append(device)
-
-            if index < len(data) - 1:
-                time.sleep(MIN_QUERY_INTERVAL_SECONDS)
+        for address, raws in targets.items():
+            rows = rows_by_address.get(address)
+            for raw in raws:
+                self._contacts[raw] = rows
+                for row in rows or []:
+                    device = self._to_device(row)
+                    if device:
+                        results.append(device)
 
         return results
 

@@ -1,3 +1,4 @@
+import re
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -48,6 +49,22 @@ class FakeClient:
         self.queries.append(query)
         if self.error:
             raise self.error
+        # COMBINED queries attribute rows by the projected `dn` column
+        # (fuzzy device matcher) — inject dn from the query's inline in~
+        # target list (repeating the last target), emulating the
+        # summarize-by shape.
+        if "partition by key" in query:
+            listed = re.search(r"in~ \(([^)]*)\)", query)
+            names = (
+                [t.strip().strip('"') for t in listed.group(1).split(",")]
+                if listed
+                else []
+            )
+            return [
+                row if row.get("dn") is not None
+                else {**row, "dn": names[min(i, len(names) - 1)] if names else ""}
+                for i, row in enumerate(self.rows)
+            ]
         return self.rows
 
 
@@ -61,6 +78,14 @@ class FakeVault:
             "XDR_CLIENT_ID": "client",
             "XDR_CLIENT_SECRET": "secret",
         }.get(key)
+
+
+@pytest.fixture(autouse=True)
+def throttle_sleeps(monkeypatch):
+    """Combined-query throttling lives in custom/xdr/batch.py — keep the
+    suite fast (the gap itself is pinned by the throttle tests)."""
+    import flowsint_enrichers.custom.xdr.batch as batch_module
+    monkeypatch.setattr(batch_module, "time", MagicMock())
 
 
 def make_enricher(graph=None, **params):
@@ -119,6 +144,113 @@ def test_query_shape_matches_live_probe():
     assert " eq " not in query
 
 
+def test_combined_query_shape():
+    """Live-probed combined shape (custom/xdr/batch.py): the fuzzy device
+    matcher cannot be a plain `in~` list, so the filter is a superset
+    (`dn in~` + first-label for short targets + `dn startswith target.`
+    for dotted ones) and the partition key is BOUNDED via iif — partition
+    by hard-caps at 64 keys, hence the smaller chunk of 25. TRUE device
+    attribution happens in Python (_owners on the projected dn)."""
+    import flowsint_enrichers.custom.device.to_users as mod
+
+    assert mod.MAX_TARGETS_PER_QUERY == 25  # below the 64-partition cap
+    query = mod.BATCH_QUERY_TEMPLATE.format(
+        days=30,
+        top=200,
+        logon_filter="",
+        targets='"pc01.corp.example", "srv01"',
+        match=mod.DeviceToUsersEnricher._build_match(
+            ["pc01.corp.example", "srv01"]
+        ),
+    )
+    assert query.startswith("DeviceLogonEvents")
+    assert 'dn in~ ("pc01.corp.example", "srv01")' in query
+    assert 'split(dn, ".")[0] in~ ("srv01")' in query
+    assert 'dn startswith "pc01.corp.example."' in query
+    assert 'extend key = iif(dn in~ ("pc01.corp.example", "srv01"), dn, split(dn, ".")[0])' in query
+    assert "by key, dn, AccountName" in query
+    assert "partition by key (top 200 by logons desc)" in query
+    assert " eq " not in query
+
+
+def test_owners_attributes_fuzzy_rows():
+    """A telemetry row belongs to EVERY selected device it matches — short
+    host and FQDN of the same box both selected -> the row counts for both
+    (exactly the fallback predicate `dn == t or dn.startswith(t + '.')`)."""
+    targets = {"pc01": None, "pc01.corp.example": None, "other": None}
+    row = {"dn": "pc01.corp.example"}
+    assert DeviceToUsersEnricher._owners(row, targets) == [
+        "pc01", "pc01.corp.example",
+    ]
+    assert DeviceToUsersEnricher._owners({"dn": "other"}, targets) == ["other"]
+    assert DeviceToUsersEnricher._owners({}, targets) == []
+    # 'pc01x' must NOT match short target 'pc01' (startswith needs the dot)
+    assert DeviceToUsersEnricher._owners({"dn": "pc01x"}, targets) == []
+
+
+@pytest.mark.asyncio
+async def test_combined_query_batches_devices_and_keeps_negatives(monkeypatch):
+    """Two devices = ONE hunting query; rows attributed by dn; a device
+    absent from the rows is a validated negative ([])."""
+    fake = FakeClient(rows=[{**SAMPLE_ROWS[0], "dn": "pc01.corp.example"}])
+    monkeypatch.setattr(
+        "flowsint_enrichers.custom.device.to_users.MsXdrClient", fake
+    )
+    enricher = make_enricher()
+    results = await enricher.scan(
+        [make_device("PC01.Corp.Example"), make_device("ghost01")]
+    )
+    assert len(fake.queries) == 1
+    assert len(results) == 1  # only pc01's row
+    # _logons keyed by the RAW device_id (postprocess() looks it up)
+    assert len(enricher._logons["PC01.Corp.Example"]) == 1
+    assert enricher._logons["ghost01"] == []
+
+
+@pytest.mark.asyncio
+async def test_case_variant_device_ids_share_rows(monkeypatch):
+    """Two nodes whose ids differ only in case are ONE query target — BOTH
+    raw ids must get the rows, never a false FAILED for the second."""
+    fake = FakeClient(rows=[{**SAMPLE_ROWS[0], "dn": "pc01.corp.example"}])
+    monkeypatch.setattr(
+        "flowsint_enrichers.custom.device.to_users.MsXdrClient", fake
+    )
+    enricher = make_enricher()
+    await enricher.scan(
+        [make_device("PC01.Corp.Example"), make_device("pc01.corp.example")]
+    )
+    assert len(fake.queries) == 1
+    assert enricher._logons["PC01.Corp.Example"] is not None
+    assert (
+        enricher._logons["PC01.Corp.Example"]
+        == enricher._logons["pc01.corp.example"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_failed_chunk_falls_back_per_device(monkeypatch):
+    """Combined query fails -> each device re-queried in the original
+    per-device shape; the FAILED-vs-negative gate survives."""
+    class BatchFailsOnly(FakeClient):
+        def hunting_query(self, query):
+            if "partition by key" in query:
+                self.queries.append(query)
+                raise XdrError("boom")
+            return super().hunting_query(query)
+
+    fake = BatchFailsOnly()
+    monkeypatch.setattr(
+        "flowsint_enrichers.custom.device.to_users.MsXdrClient", fake
+    )
+    enricher = make_enricher()
+    results = await enricher.scan(
+        [make_device("PC01.Corp.Example"), make_device("srv01")]
+    )
+    assert len(fake.queries) == 3  # 1 combined + 2 fallback singles
+    assert all(q.startswith("let target") for q in fake.queries[1:])
+    assert len(results) == 4  # both devices got the canned rows
+
+
 def test_logon_type_filter_shared_with_forward_enricher():
     from flowsint_enrichers.custom.username.to_devices import LOGON_TYPE_FILTERS
 
@@ -149,8 +281,8 @@ async def test_scan_resolves_creds_from_vault_only(monkeypatch):
     assert fake.creds == ("tenant", "client", "secret")
     assert len(results) == 2
     assert all(isinstance(u, Username) for u in results)
-    # lowercase-normalized device id reached the query
-    assert 'let target = "pc01.corp.example";' in fake.queries[0]
+    # lowercase-normalized device id reached the (combined) query
+    assert 'dn in~ ("pc01.corp.example")' in fake.queries[0]
 
 
 @pytest.mark.asyncio

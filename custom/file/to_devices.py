@@ -24,9 +24,17 @@ Caveats verified live against the tenant schema:
 - Matching uses `=~` (case-insensitive equals): users paste hashes in any
   casing and the Graph parser rejects word-form operators (`eq` -> 400).
 - Filename fallback uses `FileName =~` — exact name, any case.
+
+Query economy (15.12): files are queried in COMBINED chunks — one
+`in~`/`partition by <column>` hunting query per MAX_TARGETS_PER_QUERY (50)
+targets, not one per file (design pattern + live-probed shape constraints:
+custom/xdr/batch.py). Chunking happens WITHIN a match-column group (a
+query can only filter one column at a time), so a mixed selection of
+SHA256/SHA1/MD5/filename files costs one combined query per 50 files PER
+column. A failed chunk query falls back to per-file queries for exactly
+that chunk, keeping the FAILED-vs-negative evidence gate per file.
 """
 
-import time
 from typing import Any, Dict, List, Optional
 
 from flowsint_core.core.enricher_base import Enricher
@@ -35,7 +43,8 @@ from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_types.device import Device
 from flowsint_types.file import File
 
-from ..xdr.client import MsXdrClient, XdrError, kql_str
+from ..xdr.batch import run_chunked_queries
+from ..xdr.client import MsXdrClient, kql_str
 from ..xdr.params import xdr_params
 from ..xdr.vault import (
     missing_vault_keys,
@@ -45,8 +54,9 @@ from ..xdr.vault import (
 
 # Defender advanced hunting retention.
 MAX_RETENTION_DAYS = 30
-# Stay below the ~45 hunting calls/min tenant limit when scanning many files.
-MIN_QUERY_INTERVAL_SECONDS = 1.5
+# Files per COMBINED hunting query (`partition by` hard-caps at 64 distinct
+# partition keys, live-probed — 50 keeps the margin).
+MAX_TARGETS_PER_QUERY = 50
 
 # File model field -> DeviceFileEvents column, best hash first.
 HASH_FIELDS = (
@@ -61,6 +71,17 @@ QUERY_TEMPLATE = r"""DeviceFileEvents
 | summarize hits=count(), first_seen=min(Timestamp), last_seen=max(Timestamp), names=make_set(FileName, 5), folders=make_set(FolderPath, 5), actions=make_set(ActionType, 5), accounts=make_set(InitiatingProcessAccountName, 5), sha1=make_set(SHA1, 1), md5=make_set(MD5, 1), sha256=make_set(SHA256, 1) by DeviceName
 | top {top} by hits desc
 | project DeviceName, hits, first_seen, last_seen, names, folders, actions, accounts, sha1, md5, sha256"""
+
+# Combined shape (live-probed 15.12): `in~` is case-insensitive like the
+# fallback's `=~`; `partition by {column} (top N by hits desc)` keeps the
+# per-file device cap. Target values ABSENT from the rows are the validated
+# negatives.
+BATCH_QUERY_TEMPLATE = r"""DeviceFileEvents
+| where Timestamp > ago({days}d)
+| where {column} in~ ({targets})
+| summarize hits=count(), first_seen=min(Timestamp), last_seen=max(Timestamp), names=make_set(FileName, 5), folders=make_set(FolderPath, 5), actions=make_set(ActionType, 5), accounts=make_set(InitiatingProcessAccountName, 5), sha1=make_set(SHA1, 1), md5=make_set(MD5, 1), sha256=make_set(SHA256, 1) by {column}, DeviceName
+| partition by {column} (top {top} by hits desc)
+| project {column}, DeviceName, hits, first_seen, last_seen, names, folders, actions, accounts, sha1, md5, sha256"""
 
 
 @flowsint_enricher
@@ -175,7 +196,12 @@ class FileToDevicesEnricher(Enricher):
             unique.setdefault(f.filename, f)
         files = list(unique.values())
 
-        for index, f in enumerate(files):
+        # Group by match column: one combined query can only filter ONE
+        # column, so SHA256/SHA1/MD5/filename selections get one chunked
+        # pass each. Target key = lowercased literal (in`=~` is
+        # case-insensitive, like the fallback's `=~`).
+        groups: Dict[str, Dict[str, List[str]]] = {}
+        for f in files:
             column, value, mode = self._match_target(f)
             self._mode[f.filename] = mode
             if not value:
@@ -185,26 +211,34 @@ class FileToDevicesEnricher(Enricher):
                 )
                 self._hits[f.filename] = None
                 continue
+            groups.setdefault(column, {}).setdefault(value.lower(), []).append(f.filename)
 
-            try:
-                rows: Optional[List[Dict[str, Any]]] = client.hunting_query(
-                    self._build_query(column, value, days, top)
-                )
-            except XdrError as e:
-                Logger.error(
-                    self.sketch_id,
-                    {"message": f"file_to_devices: hunting query failed for '{f.filename}': {e}"},
-                )
-                rows = None
-
-            self._hits[f.filename] = rows
-            for row in rows or []:
-                device = self._to_device(row)
-                if device:
-                    results.append(device)
-
-            if index < len(files) - 1:
-                time.sleep(MIN_QUERY_INTERVAL_SECONDS)
+        for column, targets in groups.items():
+            rows_by_target = run_chunked_queries(
+                client,
+                self.sketch_id,
+                "file_to_devices",
+                sorted(targets),  # deterministic order, reproducible queries
+                MAX_TARGETS_PER_QUERY,
+                lambda chunk, column=column: BATCH_QUERY_TEMPLATE.format(
+                    column=column,
+                    days=days,
+                    top=top,
+                    targets=", ".join(kql_str(t) for t in chunk),
+                ),
+                lambda target, column=column: self._build_query(column, target, days, top),
+                # `partition by {column}` keys the rows; lowered (telemetry
+                # casing drifts, the targets are lowercase literals).
+                lambda row, column=column: [str(row.get(column) or "").strip().lower()],
+            )
+            for target, filenames in targets.items():
+                rows = rows_by_target.get(target)
+                for filename in filenames:
+                    self._hits[filename] = rows
+                    for row in rows or []:
+                        device = self._to_device(row)
+                        if device:
+                            results.append(device)
 
         return results
 

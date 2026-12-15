@@ -1,3 +1,4 @@
+import re
 from unittest.mock import MagicMock
 
 import pytest
@@ -64,6 +65,22 @@ class FakeClient:
         self.queries.append(query)
         if self.error:
             raise self.error
+        # COMBINED queries attribute rows by the projected `dn` column
+        # (fuzzy device matcher) — inject dn from the query's inline in~
+        # target list (repeating the last target), emulating the
+        # summarize-by shape.
+        if "partition by key" in query:
+            listed = re.search(r"in~ \(([^)]*)\)", query)
+            names = (
+                [t.strip().strip('"') for t in listed.group(1).split(",")]
+                if listed
+                else []
+            )
+            return [
+                row if row.get("dn") is not None
+                else {**row, "dn": names[min(i, len(names) - 1)] if names else ""}
+                for i, row in enumerate(self.rows)
+            ]
         return self.rows
 
 
@@ -77,6 +94,14 @@ class FakeVault:
             "XDR_CLIENT_ID": "client",
             "XDR_CLIENT_SECRET": "secret",
         }.get(key)
+
+
+@pytest.fixture(autouse=True)
+def throttle_sleeps(monkeypatch):
+    """Combined-query throttling lives in custom/xdr/batch.py — keep the
+    suite fast (the gap itself is pinned by the throttle tests)."""
+    import flowsint_enrichers.custom.xdr.batch as batch_module
+    monkeypatch.setattr(batch_module, "time", MagicMock())
 
 
 def make_enricher(graph=None, **params):
@@ -158,6 +183,103 @@ def test_severity_filter_variants():
     assert '| where VulnerabilitySeverityLevel in ("High", "Critical")' in query
     query = DeviceToCveEnricher._build_query("pc01", 5, SEVERITY_FILTERS["critical"])
     assert '| where VulnerabilitySeverityLevel == "Critical"' in query
+
+
+def test_combined_query_shape():
+    """Live-probed combined shape (custom/xdr/batch.py): fuzzy device
+    matcher as a superset filter, BOUNDED partition key (partition by
+    hard-caps at 64 keys, hence the small chunk), single-column partition
+    sort with a CVSS margin — the deterministic `cvss desc, CveId asc`
+    truncation happens in Python (_cap_cves)."""
+    import flowsint_enrichers.custom.device.to_cve as mod
+
+    assert mod.MAX_TARGETS_PER_QUERY == 10  # KB description size budget
+    query = mod.BATCH_QUERY_TEMPLATE.format(
+        targets='"pc01.corp.example", "srv01"',
+        match=mod.DeviceToUsersEnricher._build_match(
+            ["pc01.corp.example", "srv01"]
+        ),
+        cap=200 + mod.CAP_MARGIN,
+        severity_filter="",
+    )
+    assert 'dn in~ ("pc01.corp.example", "srv01")' in query
+    # short target gets the first-label clause; dotted target the startswith
+    assert 'split(dn, ".")[0] in~ ("srv01")' in query
+    assert 'dn startswith "pc01.corp.example."' in query
+    assert 'extend key = iif(dn in~ ("pc01.corp.example", "srv01"), dn, split(dn, ".")[0])' in query
+    assert "by key, dn, CveId" in query
+    # single-column sort only (multi-column sort in a partition 400s) —
+    # with the margin that the Python cap then trims deterministically
+    assert "partition by key (top 250 by cvss desc)" in query
+    assert "join kind=leftouter" in query
+    assert "TimeGenerated" not in query
+
+
+def test_cap_cves_is_deterministic_cvss_then_cveid():
+    """The Python cap reproduces the fallback's `sort by cvss desc, CveId
+    asc | take top` (null cvss last, like KQL); None stays None."""
+    rows = [
+        {"CveId": "CVE-2020-0001", "cvss": None},
+        {"CveId": "CVE-2021-0002", "cvss": "9.8"},
+        {"CveId": "CVE-2021-0001", "cvss": "9.8"},
+        {"CveId": "CVE-2019-0001", "cvss": "5.0"},
+    ]
+    capped = DeviceToCveEnricher._cap_cves(rows, top=3)
+    assert [r["CveId"] for r in capped] == [
+        "CVE-2021-0001", "CVE-2021-0002", "CVE-2019-0001",
+    ]
+    assert DeviceToCveEnricher._cap_cves(None, top=3) is None
+
+
+@pytest.mark.asyncio
+async def test_combined_query_batches_devices_and_keeps_negatives(monkeypatch):
+    """Two devices = ONE hunting query; rows attributed by their dn; a
+    device absent from the rows is a validated negative ([])."""
+    fake = FakeClient(rows=[{**SAMPLE_ROWS[0], "dn": "pc01.corp.example"}])
+    monkeypatch.setattr("flowsint_enrichers.custom.device.to_cve.MsXdrClient", fake)
+    enricher = make_enricher()
+    results = await enricher.scan([make_device("PC01.Corp.Example"), make_device("ghost01")])
+    assert len(fake.queries) == 1
+    assert len(results) == 1  # only pc01's row
+    # _vulns keyed by the RAW device_id (postprocess() looks it up)
+    assert len(enricher._vulns["PC01.Corp.Example"]) == 1
+    assert enricher._vulns["ghost01"] == []
+
+
+@pytest.mark.asyncio
+async def test_case_variant_device_ids_share_rows(monkeypatch):
+    """Two nodes whose ids differ only in case are ONE query target — BOTH
+    raw ids must get the rows, never a false FAILED for the second."""
+    fake = FakeClient(rows=[{**SAMPLE_ROWS[0], "dn": "pc01.corp.example"}])
+    monkeypatch.setattr("flowsint_enrichers.custom.device.to_cve.MsXdrClient", fake)
+    enricher = make_enricher()
+    await enricher.scan([make_device("PC01.Corp.Example"), make_device("pc01.corp.example")])
+    assert len(fake.queries) == 1
+    assert enricher._vulns["PC01.Corp.Example"] is not None
+    assert (
+        enricher._vulns["PC01.Corp.Example"]
+        == enricher._vulns["pc01.corp.example"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_failed_chunk_falls_back_per_device(monkeypatch):
+    """Combined query fails -> each device re-queried in the original
+    per-device shape; the FAILED-vs-negative gate survives."""
+    class BatchFailsOnly(FakeClient):
+        def hunting_query(self, query):
+            if "partition by key" in query:
+                self.queries.append(query)
+                raise XdrError("boom")
+            return super().hunting_query(query)
+
+    fake = BatchFailsOnly()
+    monkeypatch.setattr("flowsint_enrichers.custom.device.to_cve.MsXdrClient", fake)
+    enricher = make_enricher()
+    results = await enricher.scan([make_device("PC01.Corp.Example"), make_device("srv01")])
+    assert len(fake.queries) == 3  # 1 combined + 2 fallback singles
+    assert all(q.startswith("let target") for q in fake.queries[1:])
+    assert len(results) == 4  # both devices got the canned rows
 
 
 @pytest.mark.asyncio
@@ -243,7 +365,8 @@ async def test_scan_resolves_creds_from_vault_only(monkeypatch):
     assert fake.creds == ("tenant", "client", "secret")
     assert len(results) == 2
     assert all(isinstance(c, Cve) for c in results)
-    assert 'let target = "pc01.corp.example";' in fake.queries[0]
+    # lowercase-normalized device id reached the (combined) query
+    assert 'dn in~ ("pc01.corp.example")' in fake.queries[0]
 
 
 @pytest.mark.asyncio

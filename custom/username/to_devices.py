@@ -1,8 +1,8 @@
 """[Microsoft Defender XDR] Devices an account logged on to (DeviceLogonEvents).
 
-Runs an advanced-hunting KQL query per username, aggregated server-side
-(summarize by DeviceName, top N) — never raw event rows. Adds one
-`Device` node per hit plus a `LOGGED_ON_TO` edge from the Username node.
+Runs aggregated advanced-hunting KQL (summarize by acct/DeviceName, per-target
+top N) — never raw event rows — adding one `Device` node per hit plus a
+`LOGGED_ON_TO` edge from the Username node.
 
 Vault keys XDR_TENANT_ID, XDR_CLIENT_ID, XDR_CLIENT_SECRET are resolved by
 name from the user's Vault (app registration with Graph app permission
@@ -15,9 +15,17 @@ Caveats baked into the query:
   are always aggregated, capped by `max_devices`.
 - Case variants and domain-qualified names (DOMAIN\\user, UPN) are matched
   via tolower()/suffix matching; the bare username is extracted from the input.
+
+Query economy (15.12): selected accounts are queried in COMBINED chunks — one
+`in~`/`partition by acct` hunting query per MAX_TARGETS_PER_QUERY (50) bare
+usernames, not one per account (design pattern + live-probed shape
+constraints: custom/xdr/batch.py). The combined shape extracts the bare
+account in KQL (`split(AccountName, '\\')[-1]` — live-probed; exactly the
+`== target or endswith "\\target"` semantics of the fallback query). A failed
+chunk query falls back to per-account queries for exactly that chunk,
+keeping the FAILED-vs-negative evidence gate per account.
 """
 
-import time
 from typing import Any, Dict, List, Optional
 
 from flowsint_core.core.enricher_base import Enricher
@@ -26,7 +34,8 @@ from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_types.device import Device
 from flowsint_types.username import Username
 
-from ..xdr.client import MsXdrClient, XdrError, kql_str
+from ..xdr.batch import run_chunked_queries
+from ..xdr.client import MsXdrClient, kql_str
 from ..xdr.params import xdr_params
 from ..xdr.vault import (
     missing_vault_keys,
@@ -36,8 +45,9 @@ from ..xdr.vault import (
 
 # Defender advanced hunting retention.
 MAX_RETENTION_DAYS = 30
-# Stay below the ~45 hunting calls/min tenant limit when scanning many usernames.
-MIN_QUERY_INTERVAL_SECONDS = 1.5
+# Bare usernames per COMBINED hunting query (`partition by` hard-caps at 64
+# distinct partition keys, live-probed — 50 keeps the margin).
+MAX_TARGETS_PER_QUERY = 50
 
 # KQL specifics, all verified live against the tenant schema:
 # - \\" is the two-character escape for one literal backslash; the template is
@@ -54,6 +64,19 @@ QUERY_TEMPLATE = r"""DeviceLogonEvents
 {logon_filter}| summarize logons=count(), first_logon=min(Timestamp), last_logon=max(Timestamp), logon_types=make_set(LogonType, 5) by DeviceName
 | top {top} by logons desc
 | project DeviceName, logons, first_logon, last_logon, logon_types"""
+
+# Combined shape (live-probed 15.12): bare-account extraction via
+# split(AccountName, '\\')[-1] matches `== target or endswith "\\target"`
+# exactly, `in~` keys the filter, `partition by acct (top N by logons desc)`
+# keeps the per-account device cap. Accounts ABSENT from the rows are the
+# validated negatives.
+BATCH_QUERY_TEMPLATE = r"""DeviceLogonEvents
+| where Timestamp > ago({days}d)
+| extend acct = tolower(tostring(split(AccountName, '\\')[-1]))
+| where acct in~ ({targets})
+{logon_filter}| summarize logons=count(), first_logon=min(Timestamp), last_logon=max(Timestamp), logon_types=make_set(LogonType, 5) by acct, DeviceName
+| partition by acct (top {top} by logons desc)
+| project acct, DeviceName, logons, first_logon, last_logon, logon_types"""
 
 LOGON_TYPE_FILTERS = {
     "interactive": '| where LogonType == "Interactive"\n',
@@ -174,7 +197,12 @@ class UsernameToDevicesEnricher(Enricher):
             creds["XDR_TENANT_ID"], creds["XDR_CLIENT_ID"], creds["XDR_CLIENT_SECRET"]
         )
 
-        for index, username in enumerate(data):
+        # Bare lowercase username -> input values sharing it (DOMAIN\\user,
+        # user@corp and bare user are one query target and one row set, but
+        # each keeps its own node/edges — same rows the per-account queries
+        # would each have returned).
+        targets: Dict[str, List[str]] = {}
+        for username in data:
             bare = self._bare_username(username.value)
             if not bare:
                 Logger.error(
@@ -182,26 +210,34 @@ class UsernameToDevicesEnricher(Enricher):
                     {"message": f"username_to_devices: cannot extract a username from '{username.value}'."},
                 )
                 continue
+            targets.setdefault(bare.lower(), []).append(username.value)
 
-            try:
-                rows: Optional[List[Dict[str, Any]]] = client.hunting_query(
-                    self._build_query(bare, days, top, logon_filter)
-                )
-            except XdrError as e:
-                Logger.error(
-                    self.sketch_id,
-                    {"message": f"username_to_devices: hunting query failed for '{username.value}': {e}"},
-                )
-                rows = None
+        rows_by_target = run_chunked_queries(
+            client,
+            self.sketch_id,
+            "username_to_devices",
+            sorted(targets),  # deterministic order, reproducible queries
+            MAX_TARGETS_PER_QUERY,
+            lambda chunk: BATCH_QUERY_TEMPLATE.format(
+                days=days,
+                top=top,
+                logon_filter=logon_filter,
+                targets=", ".join(kql_str(t) for t in chunk),
+            ),
+            lambda bare: self._build_query(bare, days, top, logon_filter),
+            # `partition by acct` keys the rows; acct is KQL-lowercased, the
+            # targets are the lowercased bare names.
+            lambda row: [str(row.get("acct") or "").strip()],
+        )
 
-            self._logons[username.value] = rows
-            for row in rows or []:
-                device = self._to_device(row, username.value)
-                if device:
-                    results.append(device)
-
-            if index < len(data) - 1:
-                time.sleep(MIN_QUERY_INTERVAL_SECONDS)
+        for bare, values in targets.items():
+            rows = rows_by_target.get(bare)
+            for value in values:
+                self._logons[value] = rows
+                for row in rows or []:
+                    device = self._to_device(row, value)
+                    if device:
+                        results.append(device)
 
         return results
 

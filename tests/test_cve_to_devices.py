@@ -1,3 +1,4 @@
+import re
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -67,6 +68,21 @@ class FakeClient:
         self.queries.append(query)
         if self.error:
             raise self.error
+        # COMBINED queries (`partition by CveId`) get a CveId key injected
+        # from the query's inline in~ target list (cycling through the
+        # targets), emulating the summarize-by shape.
+        if "partition by CveId" in query:
+            listed = re.search(r"in~ \(([^)]*)\)", query)
+            names = (
+                [t.strip().strip('"') for t in listed.group(1).split(",")]
+                if listed
+                else []
+            )
+            return [
+                row if row.get("CveId") is not None
+                else {**row, "CveId": names[i % len(names)] if names else ""}
+                for i, row in enumerate(self.rows)
+            ]
         return self.rows
 
 
@@ -80,6 +96,14 @@ class FakeVault:
             "XDR_CLIENT_ID": "client",
             "XDR_CLIENT_SECRET": "secret",
         }.get(key)
+
+
+@pytest.fixture(autouse=True)
+def throttle_sleeps(monkeypatch):
+    """Combined-query throttling lives in custom/xdr/batch.py — keep the
+    suite fast (the gap itself is pinned by the throttle tests)."""
+    import flowsint_enrichers.custom.xdr.batch as batch_module
+    monkeypatch.setattr(batch_module, "time", MagicMock())
 
 
 def make_enricher(**params):
@@ -187,6 +211,29 @@ def test_query_escapes_injected_quotes():
     assert query.count('let target = "') == 1
 
 
+def test_combined_query_shape():
+    """Live-probed combined shape (custom/xdr/batch.py): `in~` is
+    case-insensitive like the fallback's `=~`, rows keyed by the projected
+    CveId, per-CVE device cap via `partition by CveId` with the fallback's
+    alphabetical sort. Chunk 10: response-size budget (800-char KB
+    description per row), not the 64-key partition cap."""
+    import flowsint_enrichers.custom.cve.to_devices as mod
+
+    assert mod.MAX_TARGETS_PER_QUERY == 10
+    query = mod.BATCH_QUERY_TEMPLATE.format(
+        top=200, targets='"cve-2021-34527", "cve-1999-0001"'
+    )
+    assert 'where CveId in~ ("cve-2021-34527", "cve-1999-0001")' in query
+    # KB leg filtered to the SAME ids (unfiltered KB project 400s on size)
+    assert query.startswith("let kb = DeviceTvmSoftwareVulnerabilitiesKB | where CveId in~")
+    assert "by CveId, DeviceName, OSPlatform" in query
+    assert "partition by CveId (top 200 by DeviceName asc)" in query
+    assert "join kind=leftouter" in query
+    assert "TimeGenerated" not in query
+    assert " eq " not in query
+    assert "dynamic(" not in query
+
+
 # ---------------------------------------------------------------------------
 # scan() behavior
 # ---------------------------------------------------------------------------
@@ -203,8 +250,9 @@ async def test_scan_resolves_creds_from_vault_only(monkeypatch):
     assert fake.creds == ("tenant", "client", "secret")
     assert len(results) == 2
     assert all(isinstance(d, Device) for d in results)
-    # normalized id reached the query
-    assert 'let target = "CVE-2021-34527";' in fake.queries[0]
+    # normalized id reached the (combined) query — lowercased target key,
+    # `in~` is case-insensitive like the fallback's `=~`
+    assert 'CveId in~ ("cve-2021-34527")' in fake.queries[0]
 
 
 @pytest.mark.asyncio
@@ -481,23 +529,69 @@ async def test_vault_lookup_exception_still_fails_cleanly(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_multi_cve_scan_keys_results_per_cve(monkeypatch):
+    """Two CVEs share ONE combined hunting query; rows are attributed by
+    their CveId key and each CVE keeps its own _vulns/_kb_meta entry."""
     fake = FakeClient()
     monkeypatch.setattr(
         "flowsint_enrichers.custom.cve.to_devices.MsXdrClient", fake
-    )
-    monkeypatch.setattr(
-        "flowsint_enrichers.custom.cve.to_devices.MIN_QUERY_INTERVAL_SECONDS", 0
     )
     enricher = make_enricher()
     cves = [Cve(cve_id="CVE-2021-34527"), Cve(cve_id="CVE-1999-0001")]
     results = await enricher.scan(cves)
 
-    assert len(fake.queries) == 2
-    assert 'let target = "CVE-2021-34527";' in fake.queries[0]
-    assert 'let target = "CVE-1999-0001";' in fake.queries[1]
+    assert len(fake.queries) == 1  # combined pass, not one query per CVE
+    assert 'CveId in~ ("cve-1999-0001", "cve-2021-34527")' in fake.queries[0]
     assert set(enricher._vulns) == {"CVE-2021-34527", "CVE-1999-0001"}
     assert set(enricher._kb_meta) == {"CVE-2021-34527", "CVE-1999-0001"}
-    assert len(results) == 4  # 2 rows replayed per CVE
+    # the fake cycles the CveId key across the 2 canned rows: each CVE gets
+    # exactly one row, attributed by its own key
+    assert len(enricher._vulns["CVE-2021-34527"]) == 1
+    assert len(enricher._vulns["CVE-1999-0001"]) == 1
+    assert len(results) == 2
+
+
+@pytest.mark.asyncio
+async def test_chunking_splits_into_multiple_combined_queries(monkeypatch):
+    """Above the chunk size the selection splits into ceil(N/chunk)
+    combined queries (response-size budget: every row carries an 800-char
+    KB description)."""
+    import flowsint_enrichers.custom.cve.to_devices as mod
+
+    assert mod.MAX_TARGETS_PER_QUERY == 10
+    monkeypatch.setattr(mod, "MAX_TARGETS_PER_QUERY", 1)
+    fake = FakeClient(rows=[])
+    monkeypatch.setattr(
+        "flowsint_enrichers.custom.cve.to_devices.MsXdrClient", fake
+    )
+    await make_enricher().scan(
+        [Cve(cve_id="CVE-2021-34527"), Cve(cve_id="CVE-1999-0001")]
+    )
+    assert len(fake.queries) == 2
+    assert all("partition by CveId" in q for q in fake.queries)
+
+
+@pytest.mark.asyncio
+async def test_failed_chunk_falls_back_per_cve(monkeypatch):
+    """Combined query fails -> each CVE re-queried in the original per-CVE
+    shape; the FAILED-vs-negative gate survives."""
+    class BatchFailsOnly(FakeClient):
+        def hunting_query(self, query):
+            if "partition by CveId" in query:
+                self.queries.append(query)
+                raise XdrError("boom")
+            return super().hunting_query(query)
+
+    fake = BatchFailsOnly()
+    monkeypatch.setattr(
+        "flowsint_enrichers.custom.cve.to_devices.MsXdrClient", fake
+    )
+    enricher = make_enricher()
+    results = await enricher.scan(
+        [Cve(cve_id="CVE-2021-34527"), Cve(cve_id="CVE-1999-0001")]
+    )
+    assert len(fake.queries) == 3  # 1 combined + 2 fallback singles
+    assert all(q.startswith("let target") for q in fake.queries[1:])
+    assert len(results) == 4  # both CVEs got the canned rows
 
 
 def test_with_kb_meta_round_trip_preserves_user_extras():

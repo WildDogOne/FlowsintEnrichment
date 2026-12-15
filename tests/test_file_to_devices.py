@@ -1,3 +1,4 @@
+import re
 from unittest.mock import MagicMock
 
 import pytest
@@ -38,7 +39,11 @@ SAMPLE_ROWS = [
 
 
 class FakeClient:
-    """Stands in for MsXdrClient; records queries, replays canned rows."""
+    """Stands in for MsXdrClient; records queries, replays canned rows.
+
+    COMBINED queries (`partition by <column>`) get that column's key
+    injected from the query's inline in~ target list (repeating the last
+    target), emulating the summarize-by shape."""
 
     def __init__(self, rows=None, error=None):
         self.rows = rows if rows is not None else SAMPLE_ROWS
@@ -56,6 +61,20 @@ class FakeClient:
         self.queries.append(query)
         if self.error:
             raise self.error
+        partitioned = re.search(r"partition by (\w+)", query)
+        if partitioned:
+            column = partitioned.group(1)
+            listed = re.search(r"in~ \(([^)]*)\)", query)
+            names = (
+                [t.strip().strip('"') for t in listed.group(1).split(",")]
+                if listed
+                else []
+            )
+            return [
+                row if row.get(column) is not None
+                else {**row, column: names[min(i, len(names) - 1)] if names else ""}
+                for i, row in enumerate(self.rows)
+            ]
         return self.rows
 
 
@@ -66,6 +85,14 @@ class FakeVault:
             "XDR_CLIENT_ID": "client",
             "XDR_CLIENT_SECRET": "secret",
         }.get(key)
+
+
+@pytest.fixture(autouse=True)
+def throttle_sleeps(monkeypatch):
+    """Combined-query throttling lives in custom/xdr/batch.py — keep the
+    suite fast (the gap itself is pinned by the throttle tests)."""
+    import flowsint_enrichers.custom.xdr.batch as batch_module
+    monkeypatch.setattr(batch_module, "time", MagicMock())
 
 
 def make_enricher(graph=None, **params):
@@ -141,6 +168,23 @@ def test_query_uses_case_insensitive_equals():
     assert "top 200 by hits desc" in query
 
 
+def test_combined_query_shape():
+    """Live-probed combined shape (custom/xdr/batch.py): `in~` is
+    case-insensitive like the fallback's `=~`, rows keyed by the match
+    column, per-file device cap via `partition by <column>`."""
+    import flowsint_enrichers.custom.file.to_devices as mod
+
+    assert mod.MAX_TARGETS_PER_QUERY == 50  # below the 64-partition cap
+    query = mod.BATCH_QUERY_TEMPLATE.format(
+        column="SHA256", days=30, top=200, targets='"aaa", "bbb"'
+    )
+    assert '| where SHA256 in~ ("aaa", "bbb")' in query
+    assert "by SHA256, DeviceName" in query
+    assert "partition by SHA256 (top 200 by hits desc)" in query
+    assert " eq " not in query
+    assert "dynamic(" not in query
+
+
 # ---------------------------------------------------------------------------
 # scan() — client mocked, no network
 # ---------------------------------------------------------------------------
@@ -170,7 +214,8 @@ async def test_filename_fallback_recorded_in_mode(monkeypatch):
     monkeypatch.setattr("flowsint_enrichers.custom.file.to_devices.MsXdrClient", fake)
     enricher = make_enricher()
     await enricher.scan([File(filename="evil.exe")])
-    assert "| where FileName =~ target" in fake.queries[0]
+    assert '| where FileName in~ ("evil.exe")' in fake.queries[0]
+    assert "partition by FileName" in fake.queries[0]
     assert enricher._mode["evil.exe"] == "filename"
 
 
@@ -313,6 +358,28 @@ async def test_duplicate_filenames_queried_once(monkeypatch):
     assert len(fake.queries) == 1
     assert "e3b0c442" in fake.queries[0]  # first occurrence wins
     assert len(results) == 2
+
+
+@pytest.mark.asyncio
+async def test_mixed_match_columns_get_one_pass_each(monkeypatch):
+    """One combined query can only filter ONE column: a SHA256 file and a
+    filename-only file cost two combined passes, each partitioned by its
+    own column — not one query per file."""
+    fake = FakeClient()
+    monkeypatch.setattr("flowsint_enrichers.custom.file.to_devices.MsXdrClient", fake)
+    enricher = make_enricher()
+    await enricher.scan(
+        [
+            File(filename="evil.exe", hash_sha256="e3b0c442"),
+            File(filename="innocent.exe"),
+            File(filename="other.exe", hash_sha256="aaaa1111"),
+        ]
+    )
+    assert len(fake.queries) == 2
+    sha_query = next(q for q in fake.queries if "partition by SHA256" in q)
+    name_query = next(q for q in fake.queries if "partition by FileName" in q)
+    assert '"aaaa1111"' in sha_query and '"e3b0c442"' in sha_query
+    assert '"innocent.exe"' in name_query
 
 
 # ---------------------------------------------------------------------------

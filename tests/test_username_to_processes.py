@@ -1,3 +1,4 @@
+import re
 from unittest.mock import MagicMock
 
 import pytest
@@ -37,7 +38,11 @@ SAMPLE_ROWS = [
 
 
 class FakeClient:
-    """Stands in for MsXdrClient; records queries, replays canned rows."""
+    """Stands in for MsXdrClient; records queries, replays canned rows.
+
+    COMBINED queries (`partition by acct`) get an acct key injected from
+    the query's inline in~ target list (repeating the last target),
+    emulating the summarize-by shape."""
 
     def __init__(self, rows=None, error=None):
         self.rows = rows if rows is not None else SAMPLE_ROWS
@@ -55,6 +60,18 @@ class FakeClient:
         self.queries.append(query)
         if self.error:
             raise self.error
+        if "partition by acct" in query:
+            listed = re.search(r"in~ \(([^)]*)\)", query)
+            names = (
+                [t.strip().strip('"') for t in listed.group(1).split(",")]
+                if listed
+                else []
+            )
+            return [
+                row if row.get("acct") is not None
+                else {**row, "acct": names[min(i, len(names) - 1)] if names else ""}
+                for i, row in enumerate(self.rows)
+            ]
         return self.rows
 
 
@@ -65,6 +82,14 @@ class FakeVault:
             "XDR_CLIENT_ID": "client",
             "XDR_CLIENT_SECRET": "secret",
         }.get(key)
+
+
+@pytest.fixture(autouse=True)
+def throttle_sleeps(monkeypatch):
+    """Combined-query throttling lives in custom/xdr/batch.py — keep the
+    suite fast (the gap itself is pinned by the throttle tests)."""
+    import flowsint_enrichers.custom.xdr.batch as batch_module
+    monkeypatch.setattr(batch_module, "time", MagicMock())
 
 
 def make_enricher(graph=None, **params):
@@ -119,6 +144,25 @@ def test_query_aggregates_by_lowercased_filename():
     assert "top 100 by execs desc" in query
     # ambiguity detection needs the cap at 2
     assert "make_set(SHA256, 2)" in query
+
+
+def test_combined_query_shape():
+    """Live-probed combined shape (custom/xdr/batch.py): bare-account
+    extraction, inline in~ list, per-account process cap via
+    `partition by acct`."""
+    import flowsint_enrichers.custom.username.to_processes as mod
+
+    assert mod.MAX_TARGETS_PER_QUERY == 50  # below the 64-partition cap
+    query = mod.BATCH_QUERY_TEMPLATE.format(
+        days=14, top=100, devcap=mod.DEVICES_SET_CAP, targets='"asmith", "jsmith"'
+    )
+    assert query.startswith("DeviceProcessEvents")
+    assert r"extend acct = tolower(tostring(split(AccountName, '\\')[-1]))" in query
+    assert 'where acct in~ ("asmith", "jsmith")' in query
+    assert "by acct, fname" in query
+    assert "partition by acct (top 100 by execs desc)" in query
+    assert "dynamic(" not in query
+    assert "InitiatingProcessAccountName" not in query
 
 
 # ---------------------------------------------------------------------------

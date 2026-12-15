@@ -1,3 +1,4 @@
+import re
 from unittest.mock import MagicMock
 
 import pytest
@@ -30,7 +31,11 @@ SAMPLE_ROWS = [
 
 
 class FakeClient:
-    """Stands in for MsXdrClient; records queries, replays canned rows."""
+    """Stands in for MsXdrClient; records queries, replays canned rows.
+
+    COMBINED queries (`partition by RemoteIP`) get a RemoteIP key injected
+    from the query's inline quoted target list (repeating the last target),
+    emulating the summarize-by shape."""
 
     def __init__(self, rows=None, error=None):
         self.rows = rows if rows is not None else SAMPLE_ROWS
@@ -48,6 +53,16 @@ class FakeClient:
         self.queries.append(query)
         if self.error:
             raise self.error
+        if "partition by RemoteIP" in query:
+            targets = re.findall(r"in~ \(([^)]*)\)", query)
+            names = (
+                [t.strip().strip('"') for t in targets[0].split(",")] if targets else []
+            )
+            return [
+                row if row.get("RemoteIP") is not None
+                else {**row, "RemoteIP": names[min(i, len(names) - 1)] if names else ""}
+                for i, row in enumerate(self.rows)
+            ]
         return self.rows
 
 
@@ -61,6 +76,14 @@ class FakeVault:
             "XDR_CLIENT_ID": "client",
             "XDR_CLIENT_SECRET": "secret",
         }.get(key)
+
+
+@pytest.fixture(autouse=True)
+def throttle_sleeps(monkeypatch):
+    """Combined-query throttling lives in custom/xdr/batch.py — keep the
+    suite fast (the gap itself is pinned by the throttle tests)."""
+    import flowsint_enrichers.custom.xdr.batch as batch_module
+    monkeypatch.setattr(batch_module, "time", MagicMock())
 
 
 def make_enricher(**params):
@@ -112,6 +135,24 @@ def test_query_aggregates_per_device():
     assert "by DeviceName" in query
 
 
+def test_combined_query_shape():
+    """The live-probed combined shape (custom/xdr/batch.py): inline in~ list
+    (a let/dynamic binding 400s), rows keyed by RemoteIP, and the per-IP
+    device cap via `partition by` (window functions 400 on this endpoint)."""
+    import flowsint_enrichers.custom.ip.to_devices as mod
+
+    assert mod.MAX_TARGETS_PER_QUERY == 50  # below the 64-partition cap
+    query = mod.BATCH_QUERY_TEMPLATE.format(
+        days=14, top=50, targets='"198.51.100.9", "203.0.113.7"'
+    )
+    assert query.startswith("DeviceNetworkEvents")
+    assert 'where RemoteIP in~ ("198.51.100.9", "203.0.113.7")' in query
+    assert "by RemoteIP, DeviceName" in query
+    assert "partition by RemoteIP (top 50 by contacts desc)" in query
+    assert "dynamic(" not in query
+    assert " eq " not in query
+
+
 def test_query_escapes_injection():
     query = IpToDevicesEnricher._build_query('1.2.3.4"; | where x == "b', 30, 200)
     # The full escaped literal must appear — quotes stay INSIDE the string,
@@ -134,7 +175,7 @@ async def test_target_is_canonicalized_before_query(monkeypatch, raw, canonical)
     # Ip validator preserves textual IPv6 forms — enricher must canonicalize.
     enricher = make_enricher()
     await enricher.scan([Ip.model_construct(address=raw)])
-    assert f'let target = "{canonical}";' in fake.queries[0]
+    assert f'"{canonical}"' in fake.queries[0]
 
 
 # ---------------------------------------------------------------------------
@@ -220,6 +261,69 @@ async def test_days_and_max_are_bounded(monkeypatch):
     await enricher.scan([Ip(address="203.0.113.7")])
     assert "ago(30d)" in fake.queries[0]  # retention clamp
     assert "top 200 by contacts desc" in fake.queries[0]  # junk -> default
+
+
+# ---------------------------------------------------------------------------
+# Combined-query behavior (custom/xdr/batch.py contract)
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_combined_query_batches_all_selected_ips(monkeypatch):
+    """N selected IPs = ONE hunting query below the chunk size; rows are
+    attributed by their RemoteIP key and an IP ABSENT from the rows is a
+    validated negative ([]), distinct from FAILED (None)."""
+    fake = FakeClient(rows=[
+        {"RemoteIP": "203.0.113.7", **SAMPLE_ROWS[0]},
+        {"RemoteIP": "203.0.113.7", **SAMPLE_ROWS[1]},
+    ])
+    monkeypatch.setattr("flowsint_enrichers.custom.ip.to_devices.MsXdrClient", fake)
+    enricher = make_enricher()
+    results = await enricher.scan(
+        [Ip(address="203.0.113.7"), Ip(address="198.51.100.9")]
+    )
+    assert len(fake.queries) == 1
+    assert 'in~ ("198.51.100.9", "203.0.113.7")' in fake.queries[0]
+    assert len(results) == 2  # rows attributed to the hitting IP only
+    assert len(enricher._contacts["203.0.113.7"]) == 2
+    assert enricher._contacts["198.51.100.9"] == []  # validated negative
+
+
+@pytest.mark.asyncio
+async def test_chunking_splits_into_multiple_combined_queries(monkeypatch):
+    """Above the chunk size the selection splits into ceil(N/chunk) queries."""
+    import flowsint_enrichers.custom.ip.to_devices as mod
+
+    monkeypatch.setattr(mod, "MAX_TARGETS_PER_QUERY", 2)
+    fake = FakeClient(rows=[])
+    monkeypatch.setattr("flowsint_enrichers.custom.ip.to_devices.MsXdrClient", fake)
+    ips = [Ip(address=f"10.0.0.{i}") for i in range(5)]
+    await make_enricher().scan(ips)
+    assert len(fake.queries) == 3  # 2 + 2 + 1
+    assert all("partition by RemoteIP" in q for q in fake.queries)
+
+
+@pytest.mark.asyncio
+async def test_failed_chunk_falls_back_to_per_ip_queries(monkeypatch):
+    """One transport failure must not condemn a whole chunk: the combined
+    query fails, each IP is re-queried in the original per-IP shape, and the
+    per-IP FAILED-vs-negative gate survives."""
+    from flowsint_enrichers.custom.xdr.client import XdrError
+
+    class BatchFailsOnly(FakeClient):
+        def hunting_query(self, query):
+            if "partition by RemoteIP" in query:
+                self.queries.append(query)
+                raise XdrError("boom")  # only the combined query fails
+            return super().hunting_query(query)
+
+    fake = BatchFailsOnly()
+    monkeypatch.setattr("flowsint_enrichers.custom.ip.to_devices.MsXdrClient", fake)
+    enricher = make_enricher()
+    results = await enricher.scan([Ip(address="1.1.1.1"), Ip(address="2.2.2.2")])
+    assert len(fake.queries) == 3  # 1 combined + 2 fallback singles
+    assert all(q.startswith("let target") for q in fake.queries[1:])
+    assert len(enricher._contacts["1.1.1.1"]) == 2
+    assert len(enricher._contacts["2.2.2.2"]) == 2
+    assert len(results) == 4
 
 
 # ---------------------------------------------------------------------------
@@ -337,7 +441,8 @@ async def test_execute_resolves_vault_secrets_and_writes_graph(monkeypatch):
     results = await enricher.execute([Ip(address="203.0.113.7")])
 
     assert len(results) == 2
-    assert fake.queries[0].startswith('let target = "203.0.113.7";')
+    assert fake.queries[0].startswith("DeviceNetworkEvents")
+    assert '"203.0.113.7"' in fake.queries[0]  # inline in~ target list
     assert "ago(14d)" in fake.queries[0]  # params survive async_init
     assert fake.creds == ("tenant", "client", "secret")
     assert graph.create_relationship.call_count == 2

@@ -20,9 +20,19 @@ username_to_devices):
   AccountName/AccountDomain; domains ride along as a node property.
 - Device nodes are lowercase FQDNs; short hostnames from the graph still
   match via the `startswith target + "."` fallback.
+
+Query economy (15.12): selected devices are queried in COMBINED chunks —
+one hunting query per MAX_TARGETS_PER_QUERY (25) device ids (design pattern
++ live-probed shape constraints: custom/xdr/batch.py). The fuzzy
+`== target or startswith target + "."` matcher cannot be an `in~` list, so
+the combined shape filters a superset (`dn in~` + first-label + startswith
+clauses), partitions a BOUNDED key (`iif(dn in~ (targets), dn, first-label)`
+— `partition by` hard-caps at 64 keys, hence the smaller chunk of 25), and
+attributes every row to its true targets in Python from the projected `dn`.
+A failed chunk query falls back to the per-device shape for exactly that
+chunk, keeping the FAILED-vs-negative evidence gate per device.
 """
 
-import time
 from typing import Any, Dict, List, Optional
 
 from flowsint_core.core.enricher_base import Enricher
@@ -34,7 +44,8 @@ from flowsint_types.username import Username
 # Shared with the forward enricher — same table, same matching semantics
 # (edge direction is likewise kept identical: Username -> Device).
 from ..username.to_devices import LOGON_TYPE_FILTERS, UsernameToDevicesEnricher
-from ..xdr.client import MsXdrClient, XdrError, kql_str
+from ..xdr.batch import run_chunked_queries
+from ..xdr.client import MsXdrClient, kql_str
 from ..xdr.params import xdr_params
 from ..xdr.vault import (
     missing_vault_keys,
@@ -44,8 +55,10 @@ from ..xdr.vault import (
 
 # Defender advanced hunting retention.
 MAX_RETENTION_DAYS = 30
-# Stay below the ~45 hunting calls/min tenant limit when scanning many devices.
-MIN_QUERY_INTERVAL_SECONDS = 1.5
+# Device ids per COMBINED hunting query. The iif key can be a target OR a
+# first label, so distinct partition keys are bounded by 2x the chunk size —
+# `partition by` hard-caps at 64 keys (live-probed), so 25 is the ceiling.
+MAX_TARGETS_PER_QUERY = 25
 
 # tolower(DeviceName) == target covers the stored lowercase FQDN; the
 # startswith fallback keeps short hostnames (srv01 -> srv01.corp.example)
@@ -58,6 +71,22 @@ DeviceLogonEvents
 | where isnotempty(AccountName)
 | top {top} by logons desc
 | project AccountName, domains, logons, first_logon, last_logon, logon_types"""
+
+# Combined shape (live-probed 15.12). Rows carry BOTH `key` (the bounded
+# partition key) and `dn` (the telemetry device name) — Python attributes
+# rows to targets by `dn` with the exact fallback predicate
+# (`dn == target or dn startswith target + "."`), so multi-target overlaps
+# (short + FQDN of one host both selected) stay sound. Devices with no
+# attributed rows are the validated negatives.
+BATCH_QUERY_TEMPLATE = r"""DeviceLogonEvents
+| where Timestamp > ago({days}d)
+| extend dn = tolower(DeviceName)
+| where {match}
+| extend key = iif(dn in~ ({targets}), dn, split(dn, ".")[0])
+{logon_filter}| summarize logons=count(), first_logon=min(Timestamp), last_logon=max(Timestamp), logon_types=make_set(LogonType, 5), domains=make_set(AccountDomain, 3) by key, dn, AccountName
+| where isnotempty(AccountName)
+| partition by key (top {top} by logons desc)
+| project key, dn, AccountName, logons, first_logon, last_logon, logon_types, domains"""
 
 
 @flowsint_enricher
@@ -172,7 +201,12 @@ class DeviceToUsersEnricher(Enricher):
             creds["XDR_TENANT_ID"], creds["XDR_CLIENT_ID"], creds["XDR_CLIENT_SECRET"]
         )
 
-        for index, device in enumerate(data):
+        # Lowercase device ids are the query targets (device nodes store
+        # lowercase FQDNs); _logons stays keyed by RAW device.device_id —
+        # ALL raw spellings of one target share its rows, so a case-variant
+        # duplicate selection never gets a false FAILED report.
+        targets: Dict[str, List[str]] = {}  # lowercase target -> raw ids
+        for device in data:
             device_id = str(device.device_id or "").strip().lower()
             if not device_id:
                 Logger.error(
@@ -180,29 +214,36 @@ class DeviceToUsersEnricher(Enricher):
                     {"message": "device_to_users: device node has no device_id."},
                 )
                 continue
+            targets.setdefault(device_id, []).append(device.device_id)
 
-            try:
-                rows: Optional[List[Dict[str, Any]]] = client.hunting_query(
-                    self._build_query(device_id, days, top, logon_filter)
-                )
-            except XdrError as e:
-                Logger.error(
-                    self.sketch_id,
-                    {"message": f"device_to_users: hunting query failed for '{device.device_id}': {e}"},
-                )
-                rows = None
+        rows_by_target = run_chunked_queries(
+            client,
+            self.sketch_id,
+            "device_to_users",
+            sorted(targets),  # deterministic order, reproducible queries
+            MAX_TARGETS_PER_QUERY,
+            lambda chunk: BATCH_QUERY_TEMPLATE.format(
+                days=days,
+                top=top,
+                logon_filter=logon_filter,
+                targets=", ".join(kql_str(t) for t in chunk),
+                match=self._build_match(chunk),
+            ),
+            lambda device_id: self._build_query(device_id, days, top, logon_filter),
+            lambda row: self._owners(row, targets),
+        )
 
-            self._logons[device.device_id] = rows
-            # merge case variants BEFORE building results so Scan.details
-            # carries one entry per account (existing-node label reuse is a
-            # postprocess concern, so labels there may differ from the graph)
-            for row in self._merge_accounts(rows or []):
+        for device_id, raw_ids in targets.items():
+            rows = rows_by_target.get(device_id)
+            # _logons keeps RAW telemetry rows (the established contract),
+            # keyed by ALL raw spellings postprocess() looks up; the
+            # per-device merge+cap is applied wherever rows are READ.
+            for raw_id in raw_ids:
+                self._logons[raw_id] = rows
+            for row in self._cap_accounts(rows, top) or []:
                 username = self._to_username(row)
                 if username:
                     results.append(username)
-
-            if index < len(data) - 1:
-                time.sleep(MIN_QUERY_INTERVAL_SECONDS)
 
         return results
 
@@ -212,6 +253,7 @@ class DeviceToUsersEnricher(Enricher):
         """Create Username nodes and LOGGED_ON_TO edges per searched device."""
         logons: Dict[str, Optional[List[Dict[str, Any]]]] = getattr(self, "_logons", {})
         days = self._bounded_int("days", default=30, low=1, high=MAX_RETENTION_DAYS)
+        top = self._bounded_int("max_users", default=200, low=1, high=1000)
         existing = self._existing_username_labels()
 
         for device in input_data or []:
@@ -229,7 +271,9 @@ class DeviceToUsersEnricher(Enricher):
                 )
                 continue
 
-            for row in self._merge_accounts(rows):
+            # merge case variants and apply the per-device top cap (the
+            # combined query caps per partition KEY, live-probed constraint)
+            for row in self._cap_accounts(rows, top):
                 # Reuse an existing Username node when the bare names match
                 # (nodeLabel is the MERGE key — 'user@corp.ch' nodes must not
                 # be shadowed by a second 'user' node).
@@ -256,6 +300,48 @@ class DeviceToUsersEnricher(Enricher):
             target=kql_str(device_id.lower()), days=days, top=top, logon_filter=logon_filter
         )
         return query
+
+    @staticmethod
+    def _build_match(chunk: List[str]) -> str:
+        """Superset filter for the fuzzy device matcher: exact `dn`, plus
+        first-label equality for short targets (`dn startswith target+"."`
+        <=> first-label match when the target has no dot), plus explicit
+        startswith clauses for dotted targets. Rows are attributed to their
+        TRUE targets in Python (_owners) — this clause only bounds which
+        rows the query scans."""
+        clauses = [f"dn in~ ({', '.join(kql_str(t) for t in chunk)})"]
+        shorts = [t for t in chunk if "." not in t]
+        if shorts:
+            clauses.append(
+                f"split(dn, \".\")[0] in~ ({', '.join(kql_str(t) for t in shorts)})"
+            )
+        clauses.extend(
+            f"dn startswith {kql_str(t + '.')}" for t in chunk if "." in t
+        )
+        return " or ".join(clauses)
+
+    @staticmethod
+    def _owners(row: Dict[str, Any], targets: Dict[str, Any]) -> List[str]:
+        """Exact fallback predicate per projected telemetry name: a row
+        belongs to every selected device it matches (short + FQDN of one
+        host both selected -> the row counts for both)."""
+        dn = str(row.get("dn") or "").strip()
+        if not dn:
+            return []
+        return [t for t in targets if dn == t or dn.startswith(t + ".")]
+
+    @classmethod
+    def _cap_accounts(
+        cls, rows: Optional[List[Dict[str, Any]]], top: int
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Merge case variants and keep the per-device `top` by logon count
+        (stable sort: ties keep first-seen spelling, like the fallback
+        query's `top N by logons desc` over already-merged accounts)."""
+        if rows is None:
+            return None
+        merged = cls._merge_accounts(rows)
+        merged.sort(key=lambda row: row["logons"], reverse=True)
+        return merged[:top]
 
     @staticmethod
     def _merge_accounts(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

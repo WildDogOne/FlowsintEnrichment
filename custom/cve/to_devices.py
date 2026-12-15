@@ -1,10 +1,10 @@
 """[Microsoft Defender XDR] Devices affected by a CVE (DeviceTvmSoftwareVulnerabilities).
 
-Runs one aggregated KQL query per CVE: case-insensitive `CveId =~` match,
-summarized per device server-side (a single common CVE can have tens of
-thousands of raw rows in this tenant — verified live), plus a
-`join kind=leftouter` against DeviceTvmSoftwareVulnerabilitiesKB which adds
-CVSS score and exploit availability without a second round-trip.
+Runs aggregated KQL queries over COMBINED CVE chunks: case-insensitive
+`CveId in~` match, summarized per (CVE, device) server-side (a single common
+CVE can have tens of thousands of raw rows in this tenant — verified live),
+plus a `join kind=leftouter` against DeviceTvmSoftwareVulnerabilitiesKB
+which adds CVSS score and exploit availability without a second round-trip.
 
 Adds one `Device` node per affected device plus a `CVE -[AFFECTS]-> Device`
 edge, and writes the KB metadata (severity/CVSS/exploit) back onto the CVE
@@ -26,9 +26,18 @@ Caveats baked into the query, all verified live against the tenant schema:
   row still exists, custom/patches/enricher_listing.py restores the
   listing; flows and POST /api/enrichers/cve_to_devices/launch work either
   way.
+
+Query economy (15.12): selected CVEs are queried in COMBINED chunks — one
+`CveId in~`/`partition by CveId` hunting query per MAX_TARGETS_PER_QUERY
+(10) CVE ids (design pattern + live-probed shape constraints:
+custom/xdr/batch.py; the chunk is small because every row carries an
+800-char KB description — response size is the limit, not the 64-key
+`partition by` cap). `partition by CveId (top N by DeviceName asc)` keeps
+the fallback query's per-CVE alphabetical device cap. A failed chunk query
+falls back to the per-CVE shape for exactly that chunk, keeping the
+FAILED-vs-negative evidence gate per CVE.
 """
 
-import time
 from typing import Any, Dict, List, Optional
 
 from flowsint_core.core.enricher_base import Enricher
@@ -37,7 +46,8 @@ from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_types.device import Device
 
 from ..cve.cve_type import Cve, create_cve_node, title_from_description
-from ..xdr.client import MsXdrClient, XdrError, kql_str
+from ..xdr.batch import run_chunked_queries
+from ..xdr.client import MsXdrClient, kql_str
 from ..xdr.params import xdr_params
 from ..xdr.vault import (
     missing_vault_keys,
@@ -45,8 +55,10 @@ from ..xdr.vault import (
     resolve_xdr_creds,
 )
 
-# Stay below the ~45 hunting calls/min tenant limit when scanning many CVEs.
-MIN_QUERY_INTERVAL_SECONDS = 1.5
+# CVE ids per COMBINED hunting query: every row carries an 800-char KB
+# description, so this is a response-size budget (the 64-key partition cap
+# would allow more).
+MAX_TARGETS_PER_QUERY = 10
 
 # Severity ranking for the roll-up written back onto the CVE node.
 SEVERITY_RANK = {"Informational": 0, "Low": 1, "Medium": 2, "High": 3, "Critical": 4}
@@ -59,6 +71,17 @@ hits | join kind=leftouter (kb) on CveId
 | project DeviceName, OSPlatform, osv, sev, products, versions, kb_ids, cvss, exploit, vector, epss, pub, vulndesc
 | sort by DeviceName asc
 | take {top}"""
+
+# Combined shape (live-probed 15.12): `in~` is case-insensitive like the
+# fallback's `=~`; rows are keyed by the projected CveId (lowercased for
+# attribution). CVEs ABSENT from the rows are the validated negatives.
+BATCH_QUERY_TEMPLATE = r"""let kb = DeviceTvmSoftwareVulnerabilitiesKB | where CveId in~ ({targets}) | project CveId, CvssScore, IsExploitAvailable, CvssVector, EpssScore, PublishedDate, vulndesc=substring(VulnerabilityDescription, 0, 800);
+DeviceTvmSoftwareVulnerabilities
+| where CveId in~ ({targets})
+| join kind=leftouter (kb) on CveId
+| summarize sev=make_set(VulnerabilitySeverityLevel, 5), products=make_set(SoftwareName, 10), versions=make_set(SoftwareVersion, 10), kb_ids=make_set(RecommendedSecurityUpdateId, 10), cvss=any(CvssScore), exploit=any(IsExploitAvailable), osv=any(OSVersion), vector=any(CvssVector), epss=any(EpssScore), pub=any(PublishedDate), vulndesc=any(vulndesc) by CveId, DeviceName, OSPlatform
+| partition by CveId (top {top} by DeviceName asc)
+| project CveId, DeviceName, OSPlatform, osv, sev, products, versions, kb_ids, cvss, exploit, vector, epss, pub, vulndesc"""
 
 
 @flowsint_enricher
@@ -154,7 +177,10 @@ class CveToDevicesEnricher(Enricher):
             creds["XDR_TENANT_ID"], creds["XDR_CLIENT_ID"], creds["XDR_CLIENT_SECRET"]
         )
 
-        for index, cve in enumerate(data):
+        # Lowercased CVE id -> input ids sharing it (Cve canonicalizes to
+        # uppercase; telemetry CveId casing drifts, `in~` is insensitive).
+        targets: Dict[str, List[str]] = {}
+        for cve in data:
             if not cve.is_well_formed:
                 Logger.error(
                     self.sketch_id,
@@ -162,27 +188,31 @@ class CveToDevicesEnricher(Enricher):
                 )
                 self._vulns[cve.cve_id] = None
                 continue
+            targets.setdefault(cve.cve_id.lower(), []).append(cve.cve_id)
 
-            try:
-                rows: Optional[List[Dict[str, Any]]] = client.hunting_query(
-                    self._build_query(cve.cve_id, top)
-                )
-            except XdrError as e:
-                Logger.error(
-                    self.sketch_id,
-                    {"message": f"cve_to_devices: hunting query failed for '{cve.cve_id}': {e}"},
-                )
-                rows = None
+        rows_by_target = run_chunked_queries(
+            client,
+            self.sketch_id,
+            "cve_to_devices",
+            sorted(targets),  # deterministic order, reproducible queries
+            MAX_TARGETS_PER_QUERY,
+            lambda chunk: BATCH_QUERY_TEMPLATE.format(
+                top=top, targets=", ".join(kql_str(t) for t in chunk)
+            ),
+            lambda target: self._build_query(target, top),
+            # `partition by CveId` keys the rows; lowered for attribution.
+            lambda row: [str(row.get("CveId") or "").strip().lower()],
+        )
 
-            self._vulns[cve.cve_id] = rows
-            self._kb_meta[cve.cve_id] = self._roll_up_kb_meta(rows)
-            for row in rows or []:
-                device = self._to_device(row, cve.cve_id)
-                if device:
-                    results.append(device)
-
-            if index < len(data) - 1:
-                time.sleep(MIN_QUERY_INTERVAL_SECONDS)
+        for target, cve_ids in targets.items():
+            rows = rows_by_target.get(target)
+            for cve_id in cve_ids:
+                self._vulns[cve_id] = rows
+                self._kb_meta[cve_id] = self._roll_up_kb_meta(rows)
+                for row in rows or []:
+                    device = self._to_device(row, cve_id)
+                    if device:
+                        results.append(device)
 
         return results
 

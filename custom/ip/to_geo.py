@@ -44,10 +44,10 @@ canonical addresses, not one per IP — so a 500-IP selection costs 10
 queries instead of 500 (Defender hunting quota and the throttle budget,
 not scan logic, are the wall-clock constraint). A failed chunk query
 falls back to per-address queries for exactly that chunk, keeping the
-FAILED-vs-validated-negative evidence gate per-IP.
+FAILED-vs-validated-negative evidence gate per-IP. Shared pattern and
+live-probed shape constraints: custom/xdr/batch.py.
 """
 
-import time
 from ipaddress import ip_address
 from typing import Any, Dict, List, Optional
 
@@ -56,7 +56,8 @@ from flowsint_core.core.logger import Logger
 from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_types.ip import Ip
 
-from ..xdr.client import MsXdrClient, XdrError, kql_str
+from ..xdr.batch import run_chunked_queries
+from ..xdr.client import MsXdrClient, kql_str
 from ..xdr.params import xdr_params
 from ..xdr.vault import (
     missing_vault_keys,
@@ -67,8 +68,6 @@ from .country_type import Country, create_country_node
 
 # Defender advanced hunting retention.
 MAX_RETENTION_DAYS = 30
-# Stay below the ~45 hunting calls/min tenant limit when scanning many IPs.
-MIN_QUERY_INTERVAL_SECONDS = 1.5
 # Canonical addresses per COMBINED hunting query (KQL `in~` + summarize by
 # IPAddress): N selected IPs cost ceil(N/this) hunting queries, not N. KQL
 # `in` tolerates hundreds of values — the chunk size bounds the failure
@@ -232,13 +231,32 @@ class IpToGeoEnricher(Enricher):
         # FAILED chunk query falls back to the per-address shape for exactly
         # that chunk, so the per-IP FAILED-vs-zero-hit evidence gate survives:
         # one transport failure never condemns the whole chunk.
-        self._queries_run = 0
-        addresses = sorted(targets)  # deterministic order, reproducible queries
-        for start in range(0, len(addresses), MAX_IPS_PER_QUERY):
-            chunk = addresses[start : start + MAX_IPS_PER_QUERY]
-            if not self._run_batch(client, chunk, targets, days):
-                for address in chunk:
-                    self._run_single(client, address, targets, days)
+        rows_by_address = run_chunked_queries(
+            client,
+            self.sketch_id,
+            "ip_to_geo",
+            sorted(targets),  # deterministic order, reproducible queries
+            MAX_IPS_PER_QUERY,
+            lambda chunk: BATCH_QUERY_TEMPLATE.format(
+                days=days, targets=", ".join(kql_str(a) for a in chunk)
+            ),
+            lambda address: QUERY_TEMPLATE.format(
+                days=days, target=kql_str(address)
+            ),
+            # `by IPAddress` keys the rows; the tenant stores lowercase
+            # canonical addresses, and both sides are lowered so IPv6 case
+            # drift never silently turns a hit into a negative.
+            lambda row: [str(row.get("IPAddress") or "").strip().lower()],
+        )
+        for address, raws in targets.items():
+            rows = rows_by_address.get(address)
+            for raw in raws:
+                if rows is None:
+                    self._geo[raw] = None
+                else:
+                    # summarize by IPAddress yields AT MOST one row per
+                    # address: [] = validated negative ({}), [row] = evidence.
+                    self._geo[raw] = rows[0] if rows else {}
 
         for ip in data:
             row = self._geo.get(ip.address)
@@ -355,79 +373,6 @@ class IpToGeoEnricher(Enricher):
         return results
 
     # -- helpers -----------------------------------------------------------
-
-    def _query(self, client, query: str) -> List[Dict[str, Any]]:
-        """One hunting query with the throttle gap before every call after
-        the first — failed queries still consume tenant hunting quota, so the
-        gap is never skipped (same contract as ip_to_devices)."""
-        if self._queries_run:
-            time.sleep(MIN_QUERY_INTERVAL_SECONDS)
-        self._queries_run += 1
-        return client.hunting_query(query)
-
-    def _run_batch(
-        self,
-        client,
-        chunk: List[str],
-        targets: Dict[str, List[str]],
-        days: int,
-    ) -> bool:
-        """One combined query for a chunk of canonical addresses.
-
-        True when the query ran: every address in the chunk gets a row, and
-        an address ABSENT from the summarize output is a VALIDATED negative
-        ({}). False on XdrError — nothing is recorded for the chunk, so the
-        caller can retry it per-address before anything is marked FAILED."""
-        query = BATCH_QUERY_TEMPLATE.format(
-            days=days, targets=", ".join(kql_str(a) for a in chunk)
-        )
-        try:
-            rows = self._query(client, query)
-        except XdrError as e:
-            Logger.error(
-                self.sketch_id,
-                {"message": f"ip_to_geo: combined hunting query failed for "
-                            f"{len(chunk)} address(es): {e} — falling back to "
-                            "per-address queries"},
-            )
-            return False
-        # `by IPAddress` keys the rows; the tenant stores lowercase canonical
-        # addresses, and both sides are lowered so IPv6 case drift never
-        # silently turns a hit into a negative.
-        by_address = {
-            str(row.get("IPAddress") or "").strip().lower(): row for row in rows
-        }
-        for address in chunk:
-            row = by_address.get(address.lower(), {})
-            for raw in targets[address]:
-                self._geo[raw] = row
-        return True
-
-    def _run_single(
-        self,
-        client,
-        address: str,
-        targets: Dict[str, List[str]],
-        days: int,
-    ) -> None:
-        """Per-address fallback query (the original shape) for one canonical
-        address of a chunk whose combined query failed."""
-        try:
-            rows = self._query(
-                client, QUERY_TEMPLATE.format(days=days, target=kql_str(address))
-            )
-            # summarize without `by` yields exactly one row when anything
-            # matched; no rows = validated negative ({} — distinct from the
-            # None that marks a FAILED query).
-            row = rows[0] if rows else {}
-        except XdrError as e:
-            Logger.error(
-                self.sketch_id,
-                {"message": f"ip_to_geo: hunting query failed for '{address}': {e}"},
-            )
-            row = None
-        for raw in targets[address]:
-            self._geo[raw] = row
 
     def _country_nodes_enabled(self) -> bool:
         """Launch-form select `create_country_node` (default on). The form

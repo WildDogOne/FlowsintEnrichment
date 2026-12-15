@@ -34,15 +34,15 @@ make image IMAGE=<your-registry>/flowsint-api:1.2.14-custom.1
 
 | Name | Input | Output | Method |
 |---|---|---|---|
-| `username_to_devices` | `Username` (UPN, `DOMAIN\user`, case variants) | `Device` nodes + `LOGGED_ON_TO` (logon evidence on the device nodes) | one aggregated `DeviceLogonEvents` hunting query per username (never raw rows) |
-| `cve_to_devices` | `CVE` (canonical uppercase id — it is the MERGE key) | `Device` nodes + `AFFECTS`; CVE node stamped CVSS/EPSS/KB metadata, severity color-coded | one aggregated `DeviceTvmSoftwareVulnerabilities` query per CVE + leftouter join to the TVM KB (CVSS, EPSS, exploit availability, title/description, vector, published date) |
-| `device_to_users` | `Device` (FQDN or short hostname) | `Username` nodes + `LOGGED_ON_TO` (existing Username nodes reused, not duplicated) | inverse of `username_to_devices`: same table/query shape, aggregated per account |
-| `device_to_cve` | `Device` (FQDN or short hostname) | `CVE` nodes + `AFFECTS` (severity color-coded, CVSS desc); `os`/`os_version` back-filled on the device | inverse of `cve_to_devices`: same tables/join, aggregated per CVE, highest CVSS first |
-| `ip_to_devices` | `Ip` | `Device` nodes + `CONTACTED` (contact count/ports/protocols/accounts on the device nodes) | one aggregated `DeviceNetworkEvents` hunting query per IP — which internal devices actually talked to it (beacons out AND connection attempts in) |
+| `username_to_devices` | `Username` (UPN, `DOMAIN\user`, case variants) | `Device` nodes + `LOGGED_ON_TO` (logon evidence on the device nodes) | aggregated `DeviceLogonEvents` hunting query per **chunk of 50 accounts** (`in~` + `partition by acct`; never raw rows; failed chunk falls back per-account) |
+| `cve_to_devices` | `CVE` (canonical uppercase id — it is the MERGE key) | `Device` nodes + `AFFECTS`; CVE node stamped CVSS/EPSS/KB metadata, severity color-coded | `DeviceTvmSoftwareVulnerabilities` query per **chunk of 10 CVEs** + leftouter join to the TVM KB (CVSS, EPSS, exploit availability, title/description, vector, published date); failed chunk falls back per-CVE |
+| `device_to_users` | `Device` (FQDN or short hostname) | `Username` nodes + `LOGGED_ON_TO` (existing Username nodes reused, not duplicated) | inverse of `username_to_devices`: same table, aggregated per account, **chunk of 25 devices** (fuzzy hostname matcher bounds the `partition by` key set) |
+| `device_to_cve` | `Device` (FQDN or short hostname) | `CVE` nodes + `AFFECTS` (severity color-coded, CVSS desc); `os`/`os_version` back-filled on the device | inverse of `cve_to_devices`: same tables/join, aggregated per CVE, **chunk of 10 devices**, deterministic `cvss desc, CveId asc` cap in Python |
+| `ip_to_devices` | `Ip` | `Device` nodes + `CONTACTED` (contact count/ports/protocols/accounts on the device nodes) | aggregated `DeviceNetworkEvents` hunting query per **chunk of 50 IPs** — which internal devices actually talked to it (beacons out AND connection attempts in); failed chunk falls back per-IP |
 | `ip_to_geo` | `Ip` | back-fills `country`/`city`/`isp` on the `Ip` node; `create_country_node` toggle (default on) also creates MapPin-icon `Country` nodes (label `"Name (CODE)"`, name + approximate centroid from an embedded generated table) + `GEOLOCATED_IN`, one per DISTINCT CountryCode | one aggregated `CloudAppEvents` query per **chunk of 50 IPs** (`in~` + `summarize by IPAddress`; failed chunk falls back per-IP) — geo/ISP from OUR OWN tenant's M365 telemetry, no third-party geo, no IOC exposure |
-| `file_to_devices` | `File` (best hash SHA256 > SHA1 > MD5, filename fallback only when hashless) | `Device` nodes + `OBSERVED_ON`; missing hash fields back-filled on the File node | one aggregated `DeviceFileEvents` query per file; every message states the match mode (hash vs filename) |
-| `username_to_processes` | `Username` (UPN/AccountName) | `File` nodes + `EXECUTED` (lowercase filename = MERGE key; ambiguity-gated hash back-fill) | one aggregated `DeviceProcessEvents` query per account, grouped by lowercased process filename (no `Process` type upstream — processes are `File` nodes; exec evidence + devices ride on the node) |
-| `username_to_signins` | `Username` (UPN/AccountName) | `Ip`/`Application`/`UserAgent` nodes + `ROAMED_FROM`/`SIGNED_IN_VIA`/`TRIED_LOGON`/`USES_UA` | two aggregated queries per account (`IdentityLogonEvents` by IP×app×success/fail + `CloudAppEvents` by User-Agent) — the Token-Replay graph in one click; enricher never writes `ATTACKED` (attribution is a human call) |
+| `file_to_devices` | `File` (best hash SHA256 > SHA1 > MD5, filename fallback only when hashless) | `Device` nodes + `OBSERVED_ON`; missing hash fields back-filled on the File node | aggregated `DeviceFileEvents` query per **chunk of 50 files per match column** (SHA256/SHA1/MD5/FileName each get one combined pass); every message states the match mode (hash vs filename) |
+| `username_to_processes` | `Username` (UPN/AccountName) | `File` nodes + `EXECUTED` (lowercase filename = MERGE key; ambiguity-gated hash back-fill) | aggregated `DeviceProcessEvents` query per **chunk of 50 accounts**, grouped by lowercased process filename (no `Process` type upstream — processes are `File` nodes; exec evidence + devices ride on the node) |
+| `username_to_signins` | `Username` (UPN/AccountName) | `Ip`/`Application`/`UserAgent` nodes + `ROAMED_FROM`/`SIGNED_IN_VIA`/`TRIED_LOGON`/`USES_UA` | two combined passes (`IdentityLogonEvents` by IP×app×success/fail + `CloudAppEvents` by User-Agent), each per **chunk of 50 accounts** — the Token-Replay graph in one click; enricher never writes `ATTACKED` (attribution is a human call) |
 | `*_to_xdr_case` (5: `ip_`, `file_`, `domain_`, `website_`, `username_`) | `Ip` / `File` / `Domain` / `Website` / `Username` | `Alert` + `Case` nodes via `DETECTED_IN` / `PART_OF_CASE`, severity color-coded; alerts carry title/severity/MITRE/threat family | ONE `alerts_v2` window per scan (newest-first `$skip` paging), per-type evidence matchers in Python (hash-first for files, subdomain rule for domains, bare-name guard for accounts) |
 | `username_to_reset_evidence` | `Username` (UPN or `fqdn\user`; bare `DOMAIN\user` reported unresolvable) | the SAME username node: Entra facts as properties — force-change flag, last admin/SSPR password reset + initiator, session revocations, `reset_method`, MFA inventory incl. phone country codes; explicit validated negatives | three Entra Graph calls per account (user by UPN, `signInActivity` by object Guid — UPN key 400s, `directoryAudits` target-guid filtered); facts as node PROPERTIES only, never colors/judgement |
 | `username_to_mfa_methods` | `Username` (UPN or `fqdn\user`) | one `MfaMethod` node per registered method + `HAS_MFA`, **color-coded by registration age** (red ≤7 d, orange ≤14 d, green older, grey = no date reported), each carrying its own `registered_at`/`age_days`/`last_used_at`; plus the aggregate MFA inventory and registration/unregistration lifecycle events with initiator IPs on the account node | methods endpoint + lifecycle pre-filtered `directoryAudits` per account; inventory parsing shared with `username_to_reset_evidence` (`custom/entra/mfa_facts.py`) so overlapping props never drift; `red_days`/`orange_days` are launch params; `sms_cleartext`/`email_cleartext` PII opt-in toggles (default **off** = masked/#hash only) write full numbers/addresses onto the method nodes **and render them in the node label** |
@@ -58,6 +58,16 @@ retention cap; the `*_to_xdr_case` family allows up to 90) plus a per-enricher
 docstring is the deep dive** — live-probed API quirks, aggregation caveats and
 honesty rules (a failed query is FAILED, never a fake "zero hits"; zero hits are
 validated negatives over the window) are documented there, not here.
+
+Query economy: every XDR hunting enricher batches the selected nodes into
+COMBINED KQL queries (`in~` + `summarize by <target key>` + `partition by`
+per-target cap) through the shared helper `custom/xdr/batch.py` — N selected
+nodes cost ceil(N / chunk size) hunting queries, not N (the Defender hunting
+quota, not scan logic, is the wall-clock constraint). A failed chunk query
+retries only that chunk per node, so the FAILED-vs-validated-negative gate
+survives batching. Live-probed shape constraints (window functions 400, the
+64-key `partition by` cap, single-column partition sort) are in the
+`batch.py` module docstring.
 
 Traps that bite graph users (details in the cited docstrings):
 
@@ -121,7 +131,8 @@ implications (tenant creds + login data) with your security team first.
 
 ```
 custom/                    # COPY'd into flowsint_enrichers/custom/ inside the image
-├── xdr/                   # MsXdrClient (token + hunting + alerts paging), vault convention,
+├── xdr/                   # MsXdrClient (token + hunting + alerts paging), batch.py (shared
+│                          # combined-chunk hunting-query helper), vault convention,
 │                          # case_types.py (Alert/Case types), case_base.py (shared *_to_xdr_case base)
 ├── entra/                 # MsEntraClient (Graph GET + paging + encode_path), vault convention,
 │                          # mfa_facts.py (shared MFA inventory builder), mfa_method_type.py

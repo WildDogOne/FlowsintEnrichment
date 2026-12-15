@@ -1,7 +1,7 @@
 """[Microsoft Defender XDR] Processes an account executed (DeviceProcessEvents).
 
-One aggregated KQL per username — same account matching as
-username_to_devices (bare name, DOMAIN\\user variants, tolower) — aggregated
+Aggregated KQL per COMBINED chunk of accounts (same account matching as
+username_to_devices: bare name, DOMAIN\\user variants, tolower) — aggregated
 per LOWERCASED process filename server-side, never raw exec rows.
 
 There is no `Process` type upstream, so processes are represented as `File`
@@ -36,9 +36,16 @@ Caveats verified live against the tenant schema:
   `tolower(FileName)`).
 - Graph hunting rejects word-form operators (`eq` -> 400); matching uses ==
   on lowered values.
+
+Query economy (15.12): selected accounts are queried in COMBINED chunks —
+one `in~`/`partition by acct` hunting query per MAX_TARGETS_PER_QUERY (50)
+bare usernames (design pattern + live-probed shape constraints:
+custom/xdr/batch.py). The combined shape extracts the bare account in KQL
+(`split(AccountName, '\\')[-1]` — exactly the fallback query's matching
+semantics). A failed chunk query falls back to per-account queries for
+exactly that chunk, keeping the FAILED-vs-negative evidence gate per account.
 """
 
-import time
 from typing import Any, Dict, List, Optional
 
 from flowsint_core.core.enricher_base import Enricher
@@ -48,7 +55,8 @@ from flowsint_types.file import File
 from flowsint_types.username import Username
 
 from ..username.to_devices import UsernameToDevicesEnricher
-from ..xdr.client import MsXdrClient, XdrError, kql_str
+from ..xdr.batch import run_chunked_queries
+from ..xdr.client import MsXdrClient, kql_str
 from ..xdr.params import xdr_params
 from ..xdr.vault import (
     missing_vault_keys,
@@ -58,8 +66,9 @@ from ..xdr.vault import (
 
 # Defender advanced hunting retention.
 MAX_RETENTION_DAYS = 30
-# Stay below the ~45 hunting calls/min tenant limit when scanning many users.
-MIN_QUERY_INTERVAL_SECONDS = 1.5
+# Bare usernames per COMBINED hunting query (`partition by` hard-caps at 64
+# distinct partition keys, live-probed — 50 keeps the margin).
+MAX_TARGETS_PER_QUERY = 50
 
 QUERY_TEMPLATE = r"""DeviceProcessEvents
 | where Timestamp > ago({days}d)
@@ -70,6 +79,20 @@ QUERY_TEMPLATE = r"""DeviceProcessEvents
 | summarize execs=count(), first_seen=min(Timestamp), last_seen=max(Timestamp), folders=make_set(FolderPath, 5), devices=make_set(DeviceName, {devcap}), accounts=make_set(AccountName, 5), sha256=make_set(SHA256, 2), sha1=make_set(SHA1, 2), md5=make_set(MD5, 2) by fname
 | top {top} by execs desc
 | project fname, execs, first_seen, last_seen, folders, devices, accounts, sha256, sha1, md5"""
+
+# Combined shape (live-probed 15.12): bare-account extraction via
+# split(AccountName, '\\')[-1], `in~` filter, `partition by acct (top N by
+# execs desc)` keeps the per-account process cap. Accounts ABSENT from the
+# rows are the validated negatives.
+BATCH_QUERY_TEMPLATE = r"""DeviceProcessEvents
+| where Timestamp > ago({days}d)
+| extend acct = tolower(tostring(split(AccountName, '\\')[-1]))
+| where acct in~ ({targets})
+| extend fname = tolower(FileName)
+| where isnotempty(fname)
+| summarize execs=count(), first_seen=min(Timestamp), last_seen=max(Timestamp), folders=make_set(FolderPath, 5), devices=make_set(DeviceName, {devcap}), accounts=make_set(AccountName, 5), sha256=make_set(SHA256, 2), sha1=make_set(SHA1, 2), md5=make_set(MD5, 2) by acct, fname
+| partition by acct (top {top} by execs desc)
+| project acct, fname, execs, first_seen, last_seen, folders, devices, accounts, sha256, sha1, md5"""
 
 # make_set cap for the devices evidence list — the graph message says "N+"
 # when it saturates, never a silently undercounted exact number.
@@ -177,7 +200,10 @@ class UsernameToProcessesEnricher(Enricher):
             creds["XDR_TENANT_ID"], creds["XDR_CLIENT_ID"], creds["XDR_CLIENT_SECRET"]
         )
 
-        for index, username in enumerate(data):
+        # Bare lowercase username -> input values sharing it (same query
+        # target and row set, but each keeps its own node/edges).
+        targets: Dict[str, List[str]] = {}
+        for username in data:
             # Same bare-name extraction as username_to_devices (DOMAIN\user,
             # UPN, case variants).
             bare = UsernameToDevicesEnricher._bare_username(username.value)
@@ -188,26 +214,33 @@ class UsernameToProcessesEnricher(Enricher):
                 )
                 self._invalid.add(username.value)
                 continue
+            targets.setdefault(bare.lower(), []).append(username.value)
 
-            try:
-                rows: Optional[List[Dict[str, Any]]] = client.hunting_query(
-                    self._build_query(bare, days, top)
-                )
-            except XdrError as e:
-                Logger.error(
-                    self.sketch_id,
-                    {"message": f"username_to_processes: hunting query failed for '{username.value}': {e}"},
-                )
-                rows = None
+        rows_by_target = run_chunked_queries(
+            client,
+            self.sketch_id,
+            "username_to_processes",
+            sorted(targets),  # deterministic order, reproducible queries
+            MAX_TARGETS_PER_QUERY,
+            lambda chunk: BATCH_QUERY_TEMPLATE.format(
+                days=days,
+                top=top,
+                devcap=DEVICES_SET_CAP,
+                targets=", ".join(kql_str(t) for t in chunk),
+            ),
+            lambda bare: self._build_query(bare, days, top),
+            # `partition by acct` keys the rows; acct is KQL-lowercased.
+            lambda row: [str(row.get("acct") or "").strip()],
+        )
 
-            self._execs[username.value] = rows
-            for row in rows or []:
-                process = self._to_file(row)
-                if process:
-                    results.append(process)
-
-            if index < len(data) - 1:
-                time.sleep(MIN_QUERY_INTERVAL_SECONDS)
+        for bare, values in targets.items():
+            rows = rows_by_target.get(bare)
+            for value in values:
+                self._execs[value] = rows
+                for row in rows or []:
+                    process = self._to_file(row)
+                    if process:
+                        results.append(process)
 
         return results
 
